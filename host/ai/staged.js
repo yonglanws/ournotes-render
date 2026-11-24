@@ -172,7 +172,7 @@ export const buildCastMessages = ({ catalog, request, config, ragContext = null 
   });
   const fixed = config.story?.cast?.length
     ? "\n本单只允许从清单里的角色选（配置的 story.cast 已限定可用角色）。" : "";
-  const ragBlock = ragContext?.promptBlock ? `\n${ragContext.promptBlock}\n` : "";
+  const ragBlock = ragContext ? formatCanonGroundingBrief({ ragContext, stage: "cast", maxChars: 1500 }) : "";
 
   return [
     {
@@ -215,7 +215,7 @@ ${musicLines}
 - 大纲 4~6 条，每条一句话，写“发生什么”，不要写镜头，也不要写台词。
 - tone 是整场的整体情绪，只能从「温暖日常 / 认真谈心 / 轻松搞笑 / 安静内省 / 紧张不安 / 明亮庆祝 / 伤感离别」里选一个；必须和事件、大纲一致，不能因为开头一两句轻松就选成喜剧。
 - title 是短标题（不超过 12 个字），logline 一句话，event 是这一场的小事件。
-- 深度理解（understanding）：拆解用户明示要求（explicitRequests）、隐含潜台词（implicitSubtext）、角色关系张力（relationshipDynamic）、情绪弧线（emotionalArc）、可呼应的官方设定/事件钩子（canonHooks）以及需规避的雷区（avoidList）。
+- 深度理解（understanding）：拆解用户明示要求（explicitRequests）、隐含潜台词（implicitSubtext）、角色关系张力（relationshipDynamic）、情绪弧线（emotionalArc）、中段转折点（turningPoint：情绪温度在哪一拍发生转折及原因）、开场日常意象（openingMotif：前 1~4 句出现的具体物件或感官细节）、收尾回扣（closingCallback：结尾 2~3 句如何轻巧呼应开场意象，替代说教总结）、各角色表里动机（characterGoals：想得到什么 vs 隐瞒什么）、可呼应的官方设定/事件钩子（canonHooks）以及需规避的雷区（avoidList）。
 - 角色互称（pairwiseAddress）：给出选中角色之间准确的中文称呼（zh）与日文称呼（ja，可选，供日语配音翻译对齐敬语与昵称）。
 - 检索词（retrievalQueries）：给下一轮 RAG 提供 2~3 条简短查询词（plot 剧情/事件、voice 角色互动口吻、worldview 地点/设定）。
 
@@ -235,6 +235,12 @@ ${musicLines}
     "implicitSubtext": "潜台词与未说出口的顾虑",
     "relationshipDynamic": "两人当前的关系张力与距离感",
     "emotionalArc": "开头试探 -> 中段轻微触动 -> 结尾自然收束",
+    "turningPoint": "中段发现对方留下的乐谱批注，语气从拘谨转为坦诚",
+    "openingMotif": "桌上逐渐变凉的罐装玉米浓汤",
+    "closingCallback": "离开前顺手把空罐扔进分类垃圾桶，轻描淡写约好明天排练",
+    "characterGoals": [
+      { "cast": "anon", "wants": "确认对方没生气", "hides": "担心自己拖了排练后腿" }
+    ],
     "canonHooks": ["可自然带出的官方细节"],
     "avoidList": ["避免说教总结、避免OOC"]
   },
@@ -253,6 +259,23 @@ ${musicLines}
   ];
 };
 
+const normalizeCharacterGoals = (raw) => {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === "string" && s(item)) {
+      out.push({ cast: "", wants: s(item).slice(0, 120), hides: "" });
+    } else if (isObj(item)) {
+      const cast = s(item.cast || item.id || item.speaker).slice(0, 40);
+      const wants = s(item.wants || item.goal || item.desire).slice(0, 120);
+      const hides = s(item.hides || item.secret || item.conceals).slice(0, 120);
+      if (wants || hides) out.push({ cast, wants, hides });
+    }
+    if (out.length >= 6) break;
+  }
+  return out;
+};
+
 const normalizeUnderstanding = (raw) => {
   if (!isObj(raw)) return null;
   const listOf = (v, limit = 6) => (Array.isArray(v) ? v.map((x) => s(x).slice(0, 120)).filter(Boolean).slice(0, limit) : []);
@@ -261,11 +284,16 @@ const normalizeUnderstanding = (raw) => {
     implicitSubtext: s(raw.implicitSubtext).slice(0, 200),
     relationshipDynamic: s(raw.relationshipDynamic).slice(0, 200),
     emotionalArc: s(raw.emotionalArc).slice(0, 200),
+    turningPoint: s(raw.turningPoint).slice(0, 200),
+    openingMotif: s(raw.openingMotif).slice(0, 140),
+    closingCallback: s(raw.closingCallback).slice(0, 160),
+    characterGoals: normalizeCharacterGoals(raw.characterGoals),
     canonHooks: listOf(raw.canonHooks),
     avoidList: listOf(raw.avoidList),
   };
   const hasAny = out.explicitRequests.length || out.implicitSubtext || out.relationshipDynamic ||
-    out.emotionalArc || out.canonHooks.length || out.avoidList.length;
+    out.emotionalArc || out.turningPoint || out.openingMotif || out.closingCallback ||
+    out.characterGoals.length || out.canonHooks.length || out.avoidList.length;
   return hasAny ? out : null;
 };
 
@@ -404,9 +432,21 @@ const formatUnderstandingBlock = (plan) => {
     if (u.implicitSubtext) lines.push(`- 潜台词与顾虑：${u.implicitSubtext}`);
     if (u.relationshipDynamic) lines.push(`- 关系张力：${u.relationshipDynamic}`);
     if (u.emotionalArc) lines.push(`- 情绪弧线：${u.emotionalArc}`);
+    if (u.turningPoint) lines.push(`- 中段转折点：${u.turningPoint}`);
+    if (u.openingMotif || u.closingCallback) {
+      lines.push(`- 意象与收尾回扣：开场「${u.openingMotif || "日常细节"}」→ 结尾「${u.closingCallback || "轻巧呼应"}」`);
+    }
+    if (u.characterGoals?.length) {
+      const nameOf = new Map((plan.cast || []).map((c) => [c.id, c.name]));
+      const goalRows = u.characterGoals.map((g) => {
+        const who = nameOf.get(g.cast) || g.cast || "角色";
+        return `${who}（想：${g.wants || "—"} / 藏：${g.hides || "—"}）`;
+      });
+      lines.push(`- 角色表里动机：${goalRows.join("；")}`);
+    }
     if (u.canonHooks?.length) lines.push(`- 官方细节钩子：${u.canonHooks.join("；")}`);
     if (u.avoidList?.length) lines.push(`- 避坑要求：${u.avoidList.join("；")}`);
-    if (lines.length) parts.push(`## 意图与关系理解\n${lines.join("\n")}`);
+    if (lines.length) parts.push(`## 戏剧张力、转折与意象呼应\n${lines.join("\n")}`);
   }
   const addrs = Array.isArray(plan?.pairwiseAddress) ? plan.pairwiseAddress : [];
   if (addrs.length) {
@@ -419,6 +459,91 @@ const formatUnderstandingBlock = (plan) => {
     parts.push(`## 角色互称（严格遵守，不要混用）\n${rows.join("\n")}`);
   }
   return parts.length ? `\n${parts.join("\n\n")}\n` : "";
+};
+
+const packExcerptsCleanly = (items, budget) => {
+  if (!Array.isArray(items) || !items.length || budget <= 0) return "";
+  const kept = [];
+  let used = 0;
+  for (const item of items) {
+    const t = String(typeof item === "string" ? item : item?.text || "").trim();
+    if (!t) continue;
+    if (kept.length && used + t.length + 2 > budget) break;
+    if (!kept.length && t.length > budget) {
+      // Truncate on line boundary, never mid-sentence inside a line.
+      const lines = t.split("\n");
+      const acc = [];
+      let len = 0;
+      for (const line of lines) {
+        if (acc.length && len + line.length + 1 > budget) break;
+        acc.push(line);
+        len += line.length + 1;
+      }
+      if (acc.length) {
+        kept.push(acc.join("\n"));
+        used += len;
+      }
+      break;
+    }
+    kept.push(t);
+    used += t.length + 2;
+  }
+  return kept.join("\n\n");
+};
+
+/**
+ * Clean section-bounded Canon & Prompt Grounding Brief (never slices mid-sentence):
+ * Separates verbatim user prompt, dramatic arc/motif, pairwiseAddress, and RAG canon excerpts.
+ */
+export const formatCanonGroundingBrief = ({
+  request = null,
+  plan = null,
+  ragContext = null,
+  stage = "dialogue",
+  maxChars = 2400,
+} = {}) => {
+  const blocks = [];
+  if (stage !== "cast" && request?.prompt) {
+    const promptLine = `用户原始提示词（必须忠实呼应，不要遗漏具体要求）：\n${String(request.prompt).trim()}`;
+    blocks.push(`## 用户原始需求\n${promptLine}`);
+  }
+
+  const understandingText = plan ? formatUnderstandingBlock(plan).trim() : "";
+  if (understandingText) blocks.push(understandingText);
+
+  const sections = ragContext?.sections;
+  const ragParts = [];
+  if (sections) {
+    let remaining = maxChars;
+    const plotText = packExcerptsCleanly(sections.canonPlot, Math.min(remaining, Math.round(maxChars * 0.45)));
+    if (plotText) {
+      ragParts.push(`### 相关官方剧情与事件参考（尊重事实连续性，不要当成背景解说背诵）\n${plotText}`);
+      remaining -= plotText.length;
+    }
+    const loreText = packExcerptsCleanly(sections.worldviewLore, Math.min(remaining, Math.round(maxChars * 0.35)));
+    if (loreText) {
+      ragParts.push(`### 世界观与角色补充设定\n${loreText}`);
+      remaining -= loreText.length;
+    }
+    if (stage !== "cast" && remaining > 120) {
+      const voiceText = packExcerptsCleanly(sections.dialogueVoice, remaining);
+      if (voiceText) {
+        ragParts.push(`### 官方对白口吻样本（只学习称呼、断句、潜台词与互动节奏，严禁照抄原句或复述原事件）\n${voiceText}`);
+      }
+    }
+  } else if (ragContext?.promptBlock) {
+    // Fallback if a mock retriever only populated `promptBlock`.
+    const cleanBlock = packExcerptsCleanly([ragContext.promptBlock], maxChars);
+    if (cleanBlock) ragParts.push(cleanBlock);
+  }
+
+  if (ragParts.length) {
+    blocks.push(
+      `## 官方剧情与设定参考（仅作事实、关系与口吻参考，严禁照抄原句或复述原剧情）\n${ragParts.join("\n\n")}`,
+    );
+  }
+
+  return blocks.length ? `\n${blocks.join("\n\n")}\n` : "";
 };
 
 const formatWorldviewCues = (ragContext, maxChars = 600) => {
@@ -485,10 +610,9 @@ export const buildDialogueMessages = ({ plan, catalog, request, config, ragConte
     ],
   };
 
-  const understandingBlock = formatUnderstandingBlock(plan);
-  const ragBlock = ragContext?.promptBlock
-    ? `\n${ragContext.promptBlock}\n（提示：只学习称呼、断句、潜台词与互动节奏，严禁照抄原句或复述原事件。）\n`
-    : "";
+  const groundingBrief = formatCanonGroundingBrief({
+    request, plan, ragContext, stage: "dialogue", maxChars: 2400,
+  });
 
   return [
     {
@@ -511,7 +635,7 @@ ${plan.logline ? `一句话：${plan.logline}` : ""}
 ${plan.setting?.location ? `地点：${plan.setting.location}` : ""}
 出场角色：
 ${castBlock(plan)}
-${understandingBlock}${ragBlock}
+${groundingBrief}
 ## 大纲（参考，不必逐条对应）
 ${outline}
 

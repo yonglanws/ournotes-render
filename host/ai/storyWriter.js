@@ -651,6 +651,9 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
   if (!plan) plan = fallbackCastPlan({ catalog, request, config });
   if (!plan.cast.length) throw new StoryWriterError("站点没有可用于选角的模型");
   if (request.title) plan.title = request.title;
+  if (!plan.understanding) {
+    logger.warn?.("cast stage returned no understanding; dialogue will rely on the raw prompt and canon excerpts only");
+  }
 
   // Pass B: Post-Cast multi-facet adaptive retrieval using Stage 1 cast, event, outline, and retrievalQueries
   let dialogueRag = null;
