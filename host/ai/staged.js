@@ -610,18 +610,22 @@ const storyboardExample = ({ plan, dialogue, catalog }) => {
   const firstSpeaker = dialogue.lines.find((l) => l.say)?.say;
   if (!firstSpeaker) return null;
   const listener = plan.cast.find((c) => c.id !== firstSpeaker);
-  // Only the first two speakers appear: the snippet is a valid opening (one person at left, the second enters at
-  // right), and the two of them do not overlap.
+  // Only the first two speakers appear: the opening may put both on stage at once (left / right), and an actor
+  // who speaks later may enter at right; either way the two of them do not overlap.
   const lines = dialogue.lines
     .filter((l) => l.say && (l.say === firstSpeaker || l.say === listener?.id))
     .slice(0, 3);
   if (!lines.length) return null;
   const stage = plan.setting?.stage || catalog.stages[0]?.id || "stage_id";
   const root = { scene: stage, camera: "middle", focus: "left", positions: { [firstSpeaker]: "left" } };
+  if (listener && lines.some((l) => l.say === listener.id)) {
+    root.positions[listener.id] = "right";
+    root.focus = 5;
+  }
   if (plan.setting?.location) root.location = plan.setting.location;
   if (plan.setting?.music) root.music = plan.setting.music;
   const beats = [root];
-  const placed = new Set([firstSpeaker]);
+  const placed = new Set(Object.keys(root.positions));
 
   lines.forEach((line, i) => {
     if (!placed.has(line.say) && placed.size < 2) {
@@ -758,10 +762,9 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
 ## 输出 JSON
 {
   "beats": [
-    { "scene": "舞台 id", "location": "地点", "music": "可选 BGM", "camera": "middle", "focus": "left",
-      "positions": { "${plan.cast[0]?.id || "a"}": "left" } },
+    { "scene": "舞台 id", "location": "地点", "music": "可选 BGM", "camera": "middle", "focus": 5,
+      "positions": { "${plan.cast[0]?.id || "a"}": "left", "${plan.cast[1]?.id || "b"}": "right" } },
     { "line": "l1", "motion": "动作名", "expression": "表情名", "focus": "left", "camera": "middle" },
-    { "positions": { "${plan.cast[0]?.id || "a"}": "left", "${plan.cast[1]?.id || "b"}": "right" }, "focus": 5 },
     { "line": "l2", "lookAt": "${plan.cast[0]?.id || "a"}", "focus": "${plan.cast[0]?.id || "a"}", "camera": "close",
       "zoom": 1.06, "zoomDuration": 4,
       "actions": [{ "at": 0, "cast": "${plan.cast[0]?.id || "a"}", "expression": "表情名" }] },
@@ -774,7 +777,7 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
 }
 
 规则：
-- 第一条 beat 必须是 scene；scene 的 positions 只放 1 人，其余角色 2~4 句后用 positions 进场。
+- 第一条 beat 必须是 scene；scene 的 positions 可以放 1 人或 2 人同场。只放 1 人时，其余角色 2~4 句后用 positions 进场；两人同台用 left / right。
 - **每个 line id 必须出现且只出现一次，顺序与台词稿完全一致**；不要在 line beat 里写 say 或 text。
 - 非 line beat 可插在合适的台词之间：scene / positions / camera / fade / pause / action / move / angle / bgm / frame / frameStop / postEffect / postEffectStop / brightness / shake / cameraShake / flash / talkWindow / stageEnv / still / subtitles / hideTalk；不要为每一句新开 scene，也不要反复 fade。
 - line beat 可写演出与特效字段：motion、expression、lookAt、focus、camera、track、zoom、zoomDuration、actions、thought、ignoreLipSync、hideTalk、focusSharp、focusTargetHead、ease、cameraDelay、focusDuration、trackDuration、pedestal、pedestalDuration、pan、panDuration、panFocusSlide、dof、dofDuration、dofLayers、dofTarget、role、roleDuration、tilt、tiltDuration、look、lookY、lookDuration、move、angle、bgm、bgmFade、bgmVolume、bgmStart、frame、frameAction、frameDuration、frameStop、postEffect、postEffectDuration、postEffectStop、brightness、shake、cameraShake、cameraShakeFade、cameraShakeStrength、flash、talkWindow、se、seDuration、seDelay、seStop、motionFadeIn、motionWait。不写 focus/camera/track 就保持当前镜头。trackDuration 只在写了 track 时有效，focusDuration/focusSharp/focusTargetHead 只在写了 focus/camera 时有效。
