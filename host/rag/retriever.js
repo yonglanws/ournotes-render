@@ -1,21 +1,24 @@
-// Adaptive Multi-Facet Canon Retriever for Ournotes:
-//   - Two-tier cold-start guard (<= 2000 chunks: eager incremental SQ8 cache; > 2000: BM25 prefilter top-96 + incremental SQ8)
-//   - Hybrid dense + BM25/CJK-bigram + character co-occurrence scoring
-//   - Adaptive variable-volume cutoff (`minScore`, `highScore`, `relativeDropRatio`, `elbowDropDelta`, dynamic `charBudget`)
-//   - Adjacent-line scene window merging (removing stride-overlap duplicate lines)
-//   - `maxPerStory` diversity cap & bigram-Jaccard near-duplicate suppression
-//   - Graceful zero-network lexical fallback when embedding API is disabled or unreachable
+// Adaptive Multi-Facet Canon Retriever for BanG Dream! Our Notes (`domain: "ournotes"`):
+//   - Stage 1: Wide multi-channel recall (BM25+CJK+phrase top-64, cast/affinity boost, dense SQ8 top-64 / prefilter 160)
+//              fused via Reciprocal Rank Fusion (RRF k=60) -> top `candidatePool` (default 32)
+//   - Stage 2: `qwen3-reranker-8b` cross-encoder reranking & calibrated score fusion (graceful fallback on error)
+//   - Stage 3: Adaptive variable-volume cutoff + ±1 adjacent-chunk context expansion + overlap-deduplicated merging
+//   - Strict Ournotes-only domain isolation across chunks and disk caches
 import path from "node:path";
 import { normName } from "../tts/voices.js";
 import { EmbeddingClient } from "./embeddingClient.js";
-import { computeCorpusFingerprint, loadOurnotesCorpus } from "./storyCorpus.js";
-import { dotSq8, loadFullSq8Index, modelSlugOf, saveFullSq8Index, Sq8VectorStore } from "./vectorIndex.js";
+import { RerankClient } from "./rerankClient.js";
+import { WINDOW_LINES, computeCorpusFingerprint, loadOurnotesCorpus } from "./storyCorpus.js";
+import {
+  RAG_DOMAIN, Sq8VectorStore, cacheSubdirName, dotSq8, loadFullSq8Index, saveFullSq8Index,
+} from "./vectorIndex.js";
 
 export const SMALL_CORPUS_THRESHOLD = 2000;
-export const LARGE_CORPUS_PREFILTER_M = 96;
+export const LARGE_CORPUS_PREFILTER_M = 160;
+const STAGE1_CHANNEL_TOP_K = 64;
+const RRF_K = 60;
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
-
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
 
 /**
@@ -27,7 +30,6 @@ export const tokenizeForLexical = (text) => {
   const ascii = src.match(/[a-z0-9_]{2,}/g);
   if (ascii) tokens.push(...ascii);
 
-  // Extract contiguous CJK runs and emit character bigrams (plus single char for 1-char runs).
   let run = "";
   const flushRun = () => {
     if (!run) return;
@@ -98,7 +100,6 @@ class LexicalIndex {
         bm25 += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + b * (dl / this.avgdl))));
       }
       if (bm25 > 0) {
-        // Normalize BM25 smoothly to [0, 1)
         let norm = bm25 / (bm25 + 2.5);
         const lowerText = this.chunks[i].text.toLowerCase();
         if (phrases.some((p) => lowerText.includes(p))) norm = Math.min(1, norm + 0.08);
@@ -168,7 +169,6 @@ const mergeAdjacentChunks = (ranked, mergeGap = 4) => {
     for (let i = 1; i < group.length; i++) {
       const next = group[i];
       if (next.chunk.lineStart - cur.chunk.lineEnd <= mergeGap) {
-        // Merge lines while deduplicating the 2-line stride overlap.
         const curLines = cur.chunk.text.split("\n");
         const nextLines = next.chunk.text.split("\n");
         const header = curLines[0];
@@ -243,9 +243,20 @@ export const buildRetrievalQueries = ({ prompt = "", event = "", location = "", 
   return queries.slice(0, 4);
 };
 
+const buildPrimaryRerankQuery = ({ prompt = "", event = "", cast = [], location = "" } = {}) => {
+  const castNames = (cast || []).map((c) => (typeof c === "string" ? c : c?.name || c?.fullName || "")).filter(Boolean);
+  return [
+    String(prompt || "").trim(),
+    event && event !== prompt ? String(event).trim() : "",
+    castNames.length ? `角色: ${castNames.join("、")}` : "",
+    location ? `地点: ${location}` : "",
+  ].filter(Boolean).join(" | ").slice(0, 600);
+};
+
 export class CanonRetriever {
-  constructor({ config = {}, chunks = [], embeddingClient = null, logger = console } = {}) {
+  constructor({ config = {}, chunks = [], embeddingClient = null, rerankClient = null, logger = console } = {}) {
     this.config = config || {};
+    this.domain = RAG_DOMAIN;
     this.adaptive = {
       minScore: 0.42,
       highScore: 0.62,
@@ -257,27 +268,46 @@ export class CanonRetriever {
       maxCharBudget: 4800,
       maxPerStory: 2,
       mergeAdjacentGap: 4,
+      expandAdjacentContext: true,
       ...(this.config.adaptive || {}),
     };
+    this.candidatePool = Math.max(4, Math.min(128, Math.round(Number(this.config.rerank?.candidatePool || 32))));
     this.enabled = this.config.enabled !== false;
     this.fallbackLexical = this.config.fallbackLexical !== false;
     this.embeddingClient = embeddingClient;
+    this.rerankClient = rerankClient;
     this.logger = logger;
-    this.chunks = Array.isArray(chunks) ? chunks : [];
+    // Enforce Ournotes-only domain isolation even if chunks are passed directly.
+    this.chunks = (Array.isArray(chunks) ? chunks : []).filter((c) => c && (!c.domain || c.domain === RAG_DOMAIN));
     this.corpusFingerprint = computeCorpusFingerprint(this.chunks);
     this.lexical = new LexicalIndex(this.chunks);
+    this._scenarioChunksMap = this._buildScenarioMap(this.chunks);
     this._store = null;
     this._fullIndex = null;
   }
 
+  _buildScenarioMap(chunks) {
+    const map = new Map();
+    for (const c of chunks) {
+      if (!c.scenarioId || c.type === "persona") continue;
+      if (!map.has(c.scenarioId)) map.set(c.scenarioId, []);
+      map.get(c.scenarioId).push(c);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.lineStart - b.lineStart);
+    }
+    return map;
+  }
+
   _ensureStore(dims = 0) {
-    const model = this.embeddingClient?.model || this.config.model || "bge-m3";
+    const model = this.embeddingClient?.model || this.config.model || "qwen3-embedding-8b";
     const wantDims = dims || this.embeddingClient?.dimensions || this.config.dimensions || 0;
     if (!this._store) {
       this._store = new Sq8VectorStore({
         cacheDir: this.config.cacheDir || "",
         model,
         dims: wantDims,
+        domain: this.domain,
         logger: this.logger,
       });
       this._store.load();
@@ -291,9 +321,9 @@ export class CanonRetriever {
   _tryLoadFullIndex(dims) {
     if (this._fullIndex) return this._fullIndex;
     if (!this.config.cacheDir) return null;
-    const model = this.embeddingClient?.model || this.config.model || "bge-m3";
-    const dir = path.join(this.config.cacheDir, `${modelSlugOf(model)}-${dims}d`);
-    const loaded = loadFullSq8Index(dir, { model, dims, corpusFingerprint: this.corpusFingerprint });
+    const model = this.embeddingClient?.model || this.config.model || "qwen3-embedding-8b";
+    const dir = path.join(this.config.cacheDir, cacheSubdirName({ domain: this.domain, model, dims }));
+    const loaded = loadFullSq8Index(dir, { domain: this.domain, model, dims, corpusFingerprint: this.corpusFingerprint });
     if (loaded && loaded.count === this.chunks.length) {
       this._fullIndex = loaded;
       return loaded;
@@ -317,7 +347,6 @@ export class CanonRetriever {
       store.putBatch(missing.map((c, i) => ({ chunkHash: c.chunkHash, vector: res.vectors[i] })));
       store.save();
     }
-    // Persist full index for small/medium corpora so future runs scan contiguously in memory.
     if (indices.length === this.chunks.length && this.chunks.length <= SMALL_CORPUS_THRESHOLD &&
         this.config.cacheDir && store.dims > 0) {
       const dims = store.dims;
@@ -331,16 +360,53 @@ export class CanonRetriever {
         data.set(row.q, i * dims);
       }
       if (allPresent) {
-        const model = this.embeddingClient?.model || this.config.model || "bge-m3";
-        const dir = path.join(this.config.cacheDir, `${modelSlugOf(model)}-${dims}d`);
+        const model = this.embeddingClient?.model || this.config.model || "qwen3-embedding-8b";
+        const dir = path.join(this.config.cacheDir, cacheSubdirName({ domain: this.domain, model, dims }));
         saveFullSq8Index(dir, {
-          model, dims, corpusFingerprint: this.corpusFingerprint,
+          domain: this.domain, model, dims, corpusFingerprint: this.corpusFingerprint,
           chunks: this.chunks, scales, data,
         });
         this._fullIndex = { count: this.chunks.length, dims, scales, data };
       }
     }
     return store;
+  }
+
+  _expandAdjacentNeighbors(items, { topScore, charBudget, highScore, mergeGap }) {
+    if (!this.adaptive.expandAdjacentContext || !items.length) return { items, expandedCount: 0 };
+    const existingIds = new Set(items.map((x) => x.chunk.id));
+    let usedChars = items.reduce((sum, x) => sum + x.chunk.text.length, 0);
+    const additions = [];
+    const maxTargets = 2;
+    let expandedTargets = 0;
+
+    for (const item of items) {
+      if (expandedTargets >= maxTargets) break;
+      const c = item.chunk;
+      if (!c.scenarioId || c.type === "persona") continue;
+      if (item.score < highScore && item.score < topScore * 0.92) continue;
+      const group = this._scenarioChunksMap.get(c.scenarioId);
+      if (!group || group.length < 2) continue;
+      const pos = group.findIndex((g) => g.id === c.id);
+      if (pos < 0) continue;
+      expandedTargets++;
+
+      for (const neighborIdx of [pos - 1, pos + 1]) {
+        if (neighborIdx < 0 || neighborIdx >= group.length) continue;
+        const nb = group[neighborIdx];
+        if (existingIds.has(nb.id)) continue;
+        const gap = neighborIdx < pos ? c.lineStart - nb.lineEnd : nb.lineStart - c.lineEnd;
+        if (gap > Math.max(mergeGap, WINDOW_LINES)) continue;
+        if (usedChars + nb.text.length > charBudget + 400) continue;
+        existingIds.add(nb.id);
+        usedChars += nb.text.length;
+        additions.push({ chunk: nb, score: item.score * 0.98, dense: item.dense, lex: item.lex, expanded: true });
+      }
+    }
+    return {
+      items: additions.length ? [...items, ...additions] : items,
+      expandedCount: additions.length,
+    };
   }
 
   async retrieve({
@@ -354,10 +420,16 @@ export class CanonRetriever {
     signal = null,
   } = {}) {
     const startedAt = Date.now();
-    const model = this.embeddingClient?.model || this.config.model || "bge-m3";
-    const empty = (mode, queries = []) => ({
+    const model = this.embeddingClient?.model || this.config.model || "qwen3-embedding-8b";
+    const rerankModel = this.rerankClient?.model || this.config.rerank?.model || "qwen3-reranker-8b";
+    const empty = (mode, queries = [], rerankMode = "disabled", rerankLatencyMs = 0) => ({
+      domain: this.domain,
       mode,
       model,
+      rerankMode,
+      rerankModel,
+      rerankLatencyMs,
+      expandedCount: 0,
       queries,
       candidateCount: 0,
       selectedCount: 0,
@@ -378,9 +450,15 @@ export class CanonRetriever {
 
     const castNames = buildCastNameSet(cast);
     const lexScores = this.lexical.scoreAll(queries);
+    const charScores = new Float32Array(this.chunks.length);
+    for (let i = 0; i < this.chunks.length; i++) {
+      charScores[i] = charAffinityScore(this.chunks[i], castNames, stage);
+    }
 
-    let mode = "lexical_fallback";
-    const scored = [];
+    // ---- Stage 1: Wide Multi-Channel Recall + RRF (k=60) ---------------------------------------------------
+    let denseAvailable = false;
+    const denseScores = new Float32Array(this.chunks.length);
+    const denseRank = new Map();
 
     if (this.embeddingClient?.available) {
       try {
@@ -393,10 +471,9 @@ export class CanonRetriever {
           if (full || this.chunks.length <= SMALL_CORPUS_THRESHOLD) {
             candidateIndices = Array.from({ length: this.chunks.length }, (_, i) => i);
           } else {
-            // Large corpus cold-start guard: pre-select top M candidates via BM25 + cast boost in <30ms.
             const pre = [];
             for (let i = 0; i < this.chunks.length; i++) {
-              const s = 0.85 * lexScores[i] + 0.15 * charAffinityScore(this.chunks[i], castNames, stage);
+              const s = 0.85 * lexScores[i] + 0.15 * charScores[i];
               if (s > 0) pre.push({ i, s });
             }
             pre.sort((a, b) => b.s - a.s);
@@ -404,7 +481,8 @@ export class CanonRetriever {
           }
 
           const store = full ? null : await this._ensureEmbeddingsForIndices(candidateIndices, signal);
-          mode = "hybrid";
+          denseAvailable = true;
+          const denseList = [];
           for (const idx of candidateIndices) {
             const chunk = this.chunks[idx];
             let maxCos = -1;
@@ -420,10 +498,12 @@ export class CanonRetriever {
               validCos++;
             }
             const sDense = validCos ? clamp(0.75 * maxCos + 0.25 * (sumCos / validCos), 0, 1) : 0;
-            const sLex = lexScores[idx];
-            const sChar = charAffinityScore(chunk, castNames, stage);
-            const fused = 0.72 * sDense + 0.20 * sLex + 0.08 * sChar;
-            scored.push({ chunk, score: fused, dense: sDense, lex: sLex });
+            denseScores[idx] = sDense;
+            if (sDense > 0) denseList.push({ idx, s: sDense });
+          }
+          denseList.sort((a, b) => b.s - a.s);
+          for (let r = 0; r < Math.min(STAGE1_CHANNEL_TOP_K, denseList.length); r++) {
+            denseRank.set(denseList[r].idx, r + 1);
           }
         }
       } catch (e) {
@@ -433,22 +513,104 @@ export class CanonRetriever {
       }
     }
 
-    if (mode !== "hybrid") {
-      if (!this.fallbackLexical) return empty("disabled", queries);
-      for (let i = 0; i < this.chunks.length; i++) {
-        const sLex = lexScores[i];
-        if (sLex <= 0) continue;
-        const sChar = charAffinityScore(this.chunks[i], castNames, stage);
-        const fused = 0.85 * sLex + 0.15 * sChar;
-        scored.push({ chunk: this.chunks[i], score: fused, dense: 0, lex: sLex });
+    if (!denseAvailable && !this.fallbackLexical) return empty("disabled", queries);
+
+    const lexList = [];
+    const charList = [];
+    for (let i = 0; i < this.chunks.length; i++) {
+      if (lexScores[i] > 0) lexList.push({ idx: i, s: lexScores[i] });
+      if (charScores[i] > 0) charList.push({ idx: i, s: charScores[i] });
+    }
+    lexList.sort((a, b) => b.s - a.s);
+    charList.sort((a, b) => b.s - a.s);
+
+    const lexRank = new Map();
+    for (let r = 0; r < Math.min(STAGE1_CHANNEL_TOP_K, lexList.length); r++) lexRank.set(lexList[r].idx, r + 1);
+    const charRank = new Map();
+    for (let r = 0; r < Math.min(STAGE1_CHANNEL_TOP_K, charList.length); r++) charRank.set(charList[r].idx, r + 1);
+
+    const poolIndices = new Set([...denseRank.keys(), ...lexRank.keys()]);
+    // Rescue cast-specific chunks if lexical/dense pool is sparse.
+    if (poolIndices.size < this.candidatePool) {
+      for (const idx of charRank.keys()) {
+        if (lexScores[idx] > 0 || denseScores[idx] > 0) poolIndices.add(idx);
       }
     }
 
+    const rrfCandidates = [];
+    for (const idx of poolIndices) {
+      const rDense = denseRank.get(idx);
+      const rLex = lexRank.get(idx);
+      const rChar = charRank.get(idx);
+      const rrf = denseAvailable
+        ? (rDense ? 1.0 / (RRF_K + rDense) : 0) + (rLex ? 0.75 / (RRF_K + rLex) : 0) + (rChar ? 0.35 / (RRF_K + rChar) : 0)
+        : (rLex ? 1.0 / (RRF_K + rLex) : 0) + (rChar ? 0.45 / (RRF_K + rChar) : 0);
+      rrfCandidates.push({
+        idx,
+        chunk: this.chunks[idx],
+        rrf,
+        dense: denseScores[idx],
+        lex: lexScores[idx],
+        charScore: charScores[idx],
+      });
+    }
+    rrfCandidates.sort((a, b) => b.rrf - a.rrf);
+    const stage2Pool = rrfCandidates.slice(0, this.candidatePool);
+
+    // ---- Stage 2: Cross-Encoder Reranking (`qwen3-reranker-8b`) & Calibrated Fusion ------------------------
+    let rerankMode = this.rerankClient?.enabled ? "fallback" : "disabled";
+    let rerankLatencyMs = 0;
+    const rerankScoreByPoolIdx = new Map();
+
+    if (this.rerankClient?.available && stage2Pool.length) {
+      try {
+        const primaryQuery = buildPrimaryRerankQuery({ prompt, event, cast, location });
+        const rrRes = await this.rerankClient.rerank({
+          query: primaryQuery,
+          documents: stage2Pool.map((item) => item.chunk.text),
+          topN: stage2Pool.length,
+          signal,
+        });
+        rerankLatencyMs = rrRes.latencyMs || 0;
+        if (rrRes.results.length) {
+          rerankMode = "reranked";
+          for (const row of rrRes.results) {
+            if (row.index >= 0 && row.index < stage2Pool.length) {
+              rerankScoreByPoolIdx.set(row.index, row.score);
+            }
+          }
+        }
+      } catch (e) {
+        if (signal?.aborted) throw signal.reason || e;
+        rerankMode = "fallback";
+        this.logger?.warn?.(`RAG rerank failed (${e.message}); falling back to Stage-1 fusion`);
+      }
+    }
+
+    const mode = denseAvailable ? "hybrid" : "lexical_fallback";
+    const scored = stage2Pool.map((item, poolIdx) => {
+      const sRerank = rerankScoreByPoolIdx.get(poolIdx);
+      let fused;
+      if (rerankMode === "reranked" && sRerank !== undefined) {
+        fused = denseAvailable
+          ? 0.65 * sRerank + 0.20 * item.dense + 0.10 * item.lex + 0.05 * item.charScore
+          : 0.72 * sRerank + 0.20 * item.lex + 0.08 * item.charScore;
+      } else {
+        fused = denseAvailable
+          ? 0.72 * item.dense + 0.20 * item.lex + 0.08 * item.charScore
+          : 0.85 * item.lex + 0.15 * item.charScore;
+      }
+      return { chunk: item.chunk, score: fused, dense: item.dense, lex: item.lex };
+    });
+
+    // ---- Stage 3: Adaptive Variable-Volume Cutoff + ±1 Context Expansion + Merging -------------------------
     const ad = this.adaptive;
-    const effectiveMinScore = mode === "hybrid" ? ad.minScore : Math.min(ad.minScore, 0.35);
+    const effectiveMinScore = (mode === "hybrid" || rerankMode === "reranked")
+      ? ad.minScore
+      : Math.min(ad.minScore, 0.35);
     const aboveFloor = scored.filter((item) => item.score >= effectiveMinScore);
     if (!aboveFloor.length) {
-      return { ...empty(mode, queries), candidateCount: scored.length };
+      return { ...empty(mode, queries, rerankMode, rerankLatencyMs), candidateCount: scored.length };
     }
     aboveFloor.sort((a, b) => b.score - a.score);
 
@@ -462,7 +624,6 @@ export class CanonRetriever {
     );
     if (stage === "cast") charBudget = Math.min(charBudget, 1500);
 
-    // Dynamic relative-drop & elbow cutoff
     const cut = [];
     for (let i = 0; i < aboveFloor.length; i++) {
       const item = aboveFloor[i];
@@ -475,8 +636,10 @@ export class CanonRetriever {
       if (cut.length >= ad.maxChunks * 2) break;
     }
 
-    // Merge adjacent chunks from the same scenarioId before applying diversity & charBudget packing.
-    const merged = mergeAdjacentChunks(cut, ad.mergeAdjacentGap);
+    const { items: expandedItems, expandedCount } = this._expandAdjacentNeighbors(cut, {
+      topScore, charBudget, highScore: ad.highScore, mergeGap: ad.mergeAdjacentGap,
+    });
+    const merged = mergeAdjacentChunks(expandedItems, ad.mergeAdjacentGap);
 
     const selected = [];
     const perStory = new Map();
@@ -496,6 +659,7 @@ export class CanonRetriever {
 
     const toExcerpt = (item) => ({
       id: item.chunk.id,
+      domain: this.domain,
       storyId: item.chunk.storyId,
       story: item.chunk.story,
       sourceKind: item.chunk.sourceKind,
@@ -515,8 +679,13 @@ export class CanonRetriever {
 
     const promptBlock = formatPromptBlock(sections, { stage });
     return {
+      domain: this.domain,
       mode,
       model,
+      rerankMode,
+      rerankModel,
+      rerankLatencyMs,
+      expandedCount,
       queries,
       candidateCount: scored.length,
       selectedCount: selected.length,
@@ -536,6 +705,7 @@ export const createCanonRetriever = ({
   rootDir = "",
   siteDir = "",
   embeddingClient = null,
+  rerankClient = null,
   logger = console,
 } = {}) => {
   const ragCfg = config.llm?.rag || {};
@@ -552,14 +722,25 @@ export const createCanonRetriever = ({
         logger,
       });
 
+  const allowPrivate = config.security?.allowPrivateServiceEndpoints === true;
   const client = embeddingClient || (ragCfg.enabled !== false
     ? new EmbeddingClient(ragCfg, {
         llmConfig: config.llm,
         apiKey: config.secrets?.ragApiKey || config.secrets?.llmApiKey || "",
-        allowPrivate: config.security?.allowPrivateServiceEndpoints === true,
+        allowPrivate,
         logger,
       })
     : null);
 
-  return new CanonRetriever({ config: ragCfg, chunks, embeddingClient: client, logger });
+  const reranker = rerankClient || (ragCfg.enabled !== false && ragCfg.rerank?.enabled !== false
+    ? new RerankClient(ragCfg.rerank || {}, {
+        ragConfig: ragCfg,
+        llmConfig: config.llm,
+        apiKey: config.secrets?.ragRerankApiKey || config.secrets?.ragApiKey || config.secrets?.llmApiKey || "",
+        allowPrivate,
+        logger,
+      })
+    : null);
+
+  return new CanonRetriever({ config: ragCfg, chunks, embeddingClient: client, rerankClient: reranker, logger });
 };

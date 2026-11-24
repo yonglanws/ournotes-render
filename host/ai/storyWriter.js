@@ -401,8 +401,13 @@ const summarizeRag = ({ castRag = null, dialogueRag = null, singleRag = null } =
   const primary = dialogueRag || singleRag || castRag;
   if (!primary) return null;
   return {
+    domain: primary.domain || "ournotes",
     mode: primary.mode,
     model: primary.model,
+    rerankMode: primary.rerankMode || "disabled",
+    rerankModel: primary.rerankModel || "",
+    rerankLatencyMs: (castRag?.rerankLatencyMs || 0) + (dialogueRag?.rerankLatencyMs || 0) + (singleRag?.rerankLatencyMs || 0),
+    expandedCount: primary.expandedCount || 0,
     selectedCount: primary.selectedCount,
     totalChars: primary.totalChars,
     charBudget: primary.charBudget,
