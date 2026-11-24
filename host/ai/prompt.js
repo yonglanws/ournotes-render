@@ -308,7 +308,7 @@ export const officialDenominatorNote = () =>
   `按有文本行是 ${pct1(OFFICIAL_TARGETS.distance4TextLineShare)}%。`;
 
 // `plan`: the director's plan (object or text), shown to the script writer as notes.
-export const buildStoryMessages = ({ catalog, request, config, plan = null }) => {
+export const buildStoryMessages = ({ catalog, request, config, plan = null, ragContext = null }) => {
   const language = request.language || catalog.language;
   const title = request.title || config.story.title || "";
   const minutes = Number(request.targetMinutes ?? config.story.targetMinutes ?? 3);
@@ -451,6 +451,7 @@ export const buildStoryMessages = ({ catalog, request, config, plan = null }) =>
   const planNotes = plan
     ? `\n## 导演计划（参考，不要照抄字段）\n${(typeof plan === "string" ? plan : JSON.stringify(plan)).slice(0, MAX_PLAN_CHARS)}\n`
     : "";
+  const ragNotes = ragContext?.promptBlock ? `\n${ragContext.promptBlock}\n` : "";
 
   const user = `## 任务
 ${request.mode === "chat"
@@ -464,7 +465,7 @@ ${chatNote}${historyBlock}
 - 台词总量 ${lineRange} 条（目标约 ${lineBudget} 条，按有文本 Talk 行计）；一场戏只推进一个事件或一个情绪转折。
 - 可用的底本 base：${catalog.manifest}（必须原样写入脚本的 base 字段）
 - 可用语言：${(catalog.languages || [language]).filter(Boolean).join(", ")}
-${planNotes}
+${planNotes}${ragNotes}
 ## 官方节奏（30 部官方样本：8 部本地章节 + 22 部双人友情戏）
 - 台词：整条台词常见 1~${OFFICIAL_TARGETS.lineCharsP90} 字（均值 ${fixed(OFFICIAL_TARGETS.lineCharsMean, 1)} 字、中位 ${OFFICIAL_TARGETS.lineCharsMedian}、p90 ${OFFICIAL_TARGETS.lineCharsP90}）；显式换行片段常见 7~17 字、均值 ${fixed(OFFICIAL_TARGETS.segmentCharsMean, 1)} 字；约 ${pct(OFFICIAL_TARGETS.twoLineShare)}% 两行，三行以上不足 1%；2~6 字短反应约 ${pct(OFFICIAL_TARGETS.shortShare)}%；省略号约 ${pct(OFFICIAL_TARGETS.ellipsisShare)}%、问号约 ${pct(OFFICIAL_TARGETS.questionShare)}%、叹号约 ${pct(OFFICIAL_TARGETS.exclaimShare)}%。
 - 话轮：约 ${pct(OFFICIAL_TARGETS.soloRunShare)}% 的连续说话人段只有一句，均值约 ${fixed(OFFICIAL_TARGETS.speakerRunMean, 1)} 句；官方单集约 ${OFFICIAL_TARGETS.textLinesPerEpisodeMin}~${OFFICIAL_TARGETS.textLinesPerEpisodeMax} 条有文本台词（均值约 ${fixed(OFFICIAL_TARGETS.textLinesPerEpisodeMean, 1)}，时长约 1~2.5 分钟），本场按 ${OFFICIAL_TARGETS.linesPerMinute} 条/分钟换算成上面的目标范围。默认 1 人开场，只有剧情需要时才让 2 人从第一拍同场；否则第二人 2~4 句后进场；不要机械一人一句，也不要每次都写长段。

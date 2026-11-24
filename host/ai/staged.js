@@ -145,7 +145,7 @@ const castBlock = (plan) => plan.cast
 // Pass 1: cast and micro-event
 // ---------------------------------------------------------------------------
 
-export const buildCastMessages = ({ catalog, request, config }) => {
+export const buildCastMessages = ({ catalog, request, config, ragContext = null }) => {
   const language = request.language || catalog.language;
   const budget = lineBudgetFor(request, config);
   const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
@@ -172,13 +172,14 @@ export const buildCastMessages = ({ catalog, request, config }) => {
   });
   const fixed = config.story?.cast?.length
     ? "\n本单只允许从清单里的角色选（配置的 story.cast 已限定可用角色）。" : "";
+  const ragBlock = ragContext?.promptBlock ? `\n${ragContext.promptBlock}\n` : "";
 
   return [
     {
       role: "system",
       content: [
         "你是《BanG Dream! Our Notes》的编剧兼选角。",
-        "这是多轮写作的第一轮：只选角色、设计一个很小的具体事件，并给出剧情大纲。",
+        "这是多轮写作的第一轮：深度理解用户意图、选角色、设计一个很小的具体事件，并给出剧情大纲、角色互称（pairwiseAddress）与检索关键词（retrievalQueries）。",
         "不要写台词，不要写镜头、动作、表情或 BGM。只输出一个 JSON 对象。",
       ].join("\n"),
     },
@@ -190,7 +191,7 @@ ${request.prompt || "写一段安静的日常对话。"}
 - 语言：${language}
 - 目标时长：约 ${minutes(request, config)} 分钟，约 ${budget} 句台词（按官方有文本 Talk 行计；单集常见 ${OFFICIAL_TARGETS.textLinesPerEpisodeMin}~${OFFICIAL_TARGETS.textLinesPerEpisodeMax} 条，本场按时长换算）
 - 底本：${catalog.manifest}
-
+${ragBlock}
 ## 可选角色（每个角色列出全部服装；model 必须写完整 id）
 ${modelLines}
 ${fixed}
@@ -214,6 +215,9 @@ ${musicLines}
 - 大纲 4~6 条，每条一句话，写“发生什么”，不要写镜头，也不要写台词。
 - tone 是整场的整体情绪，只能从「温暖日常 / 认真谈心 / 轻松搞笑 / 安静内省 / 紧张不安 / 明亮庆祝 / 伤感离别」里选一个；必须和事件、大纲一致，不能因为开头一两句轻松就选成喜剧。
 - title 是短标题（不超过 12 个字），logline 一句话，event 是这一场的小事件。
+- 深度理解（understanding）：拆解用户明示要求（explicitRequests）、隐含潜台词（implicitSubtext）、角色关系张力（relationshipDynamic）、情绪弧线（emotionalArc）、可呼应的官方设定/事件钩子（canonHooks）以及需规避的雷区（avoidList）。
+- 角色互称（pairwiseAddress）：给出选中角色之间准确的中文称呼（zh）与日文称呼（ja，可选，供日语配音翻译对齐敬语与昵称）。
+- 检索词（retrievalQueries）：给下一轮 RAG 提供 2~3 条简短查询词（plot 剧情/事件、voice 角色互动口吻、worldview 地点/设定）。
 
 ## 输出 JSON
 {
@@ -225,12 +229,81 @@ ${musicLines}
   "cast": [
     { "id": "anon", "model": "模型 id", "name": "显示名", "role": "本场功能" }
   ],
-  "outline": ["开场……", "闲聊……", "发现/请求……", "情绪转一次……", "收尾……"]
+  "outline": ["开场……", "闲聊……", "发现/请求……", "情绪转一次……", "收尾……"],
+  "understanding": {
+    "explicitRequests": ["用户明确要求的元素"],
+    "implicitSubtext": "潜台词与未说出口的顾虑",
+    "relationshipDynamic": "两人当前的关系张力与距离感",
+    "emotionalArc": "开头试探 -> 中段轻微触动 -> 结尾自然收束",
+    "canonHooks": ["可自然带出的官方细节"],
+    "avoidList": ["避免说教总结、避免OOC"]
+  },
+  "pairwiseAddress": [
+    { "from": "anon", "to": "tomori", "zh": "灯", "ja": "燈" }
+  ],
+  "retrievalQueries": {
+    "plot": "相关剧情或地点关键词",
+    "voice": "出场角色互动与日常对话风格",
+    "worldview": "乐队或地点设定关键词"
+  }
 }
 
 只输出 JSON 对象本身，不要 markdown 或解释。`,
     },
   ];
+};
+
+const normalizeUnderstanding = (raw) => {
+  if (!isObj(raw)) return null;
+  const listOf = (v, limit = 6) => (Array.isArray(v) ? v.map((x) => s(x).slice(0, 120)).filter(Boolean).slice(0, limit) : []);
+  const out = {
+    explicitRequests: listOf(raw.explicitRequests),
+    implicitSubtext: s(raw.implicitSubtext).slice(0, 200),
+    relationshipDynamic: s(raw.relationshipDynamic).slice(0, 200),
+    emotionalArc: s(raw.emotionalArc).slice(0, 200),
+    canonHooks: listOf(raw.canonHooks),
+    avoidList: listOf(raw.avoidList),
+  };
+  const hasAny = out.explicitRequests.length || out.implicitSubtext || out.relationshipDynamic ||
+    out.emotionalArc || out.canonHooks.length || out.avoidList.length;
+  return hasAny ? out : null;
+};
+
+const normalizePairwiseAddress = (raw, cast) => {
+  if (!Array.isArray(raw) || !raw.length) return [];
+  const byId = new Map(cast.map((c) => [c.id, c.id]));
+  const byName = new Map(cast.map((c) => [lower(c.name), c.id]));
+  const resolveRef = (val) => {
+    const v = s(val);
+    if (!v) return "";
+    return byId.get(v) || byName.get(lower(v)) || v;
+  };
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!isObj(item)) continue;
+    const from = resolveRef(item.from);
+    const to = resolveRef(item.to);
+    const zh = s(item.zh || item.address || item.call).slice(0, 24);
+    const ja = s(item.ja || item.jp).slice(0, 24);
+    if (!from || !to || from === to || (!zh && !ja)) continue;
+    const key = `${from}->${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ from, to, ...(zh ? { zh } : {}), ...(ja ? { ja } : {}) });
+    if (out.length >= 12) break;
+  }
+  return out;
+};
+
+const normalizeRetrievalQueries = (raw) => {
+  if (!isObj(raw)) return {};
+  const out = {};
+  for (const key of ["plot", "voice", "worldview"]) {
+    const val = s(raw[key]).slice(0, 160);
+    if (val) out[key] = val;
+  }
+  return out;
 };
 
 // Accept a plan only when at least one known model came back; the caller falls back to the site's own cast otherwise.
@@ -289,6 +362,9 @@ export const normalizeCastPlan = (raw, { catalog, request, config }) => {
     },
     cast,
     outline,
+    understanding: normalizeUnderstanding(doc.understanding),
+    pairwiseAddress: normalizePairwiseAddress(doc.pairwiseAddress, cast),
+    retrievalQueries: normalizeRetrievalQueries(doc.retrievalQueries),
   };
 };
 
@@ -309,6 +385,9 @@ export const fallbackCastPlan = ({ catalog, request, config }) => {
     setting: { stage: "", location: "", music: "" },
     cast,
     outline: [],
+    understanding: null,
+    pairwiseAddress: [],
+    retrievalQueries: {},
   };
 };
 

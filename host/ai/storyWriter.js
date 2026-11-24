@@ -395,7 +395,7 @@ const combineUsage = (calls) => {
   return out;
 };
 
-const generateSingle = async ({ llm, catalog, request, config, logger, signal, onProgress = () => {} }) => {
+const generateSingle = async ({ llm, catalog, request, config, logger, signal, retriever = null, onProgress = () => {} }) => {
   const startedAt = Date.now();
   const stages = [];
   const stageWarnings = [];
@@ -420,6 +420,20 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, o
   const maxOnStage = maxOnStageOf(config);
   // single 只有一次主生成：先把大角色池缩到这场戏需要的几个人，主提示词只带他们的紧凑人设。
   const narrowed = await resolveFastCast({ catalog, request, config, llm, logger, signal });
+  let singleRag = null;
+  if (retriever && request.prompt) {
+    try {
+      singleRag = await retriever.retrieve({
+        prompt: request.prompt,
+        stage: "single",
+        cast: (narrowed.models || []).slice(0, maxOnStage).map((m) => ({ name: m.name, fullName: m.character })),
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`RAG single retrieval failed (${e.message}); continuing without canon context`);
+    }
+  }
   // Optional first pass: a short director's plan. It improves shot flow and acting; a failure only loses the notes.
   let plan = null;
   if (config.llm.directorPlan === true) {
@@ -433,7 +447,7 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, o
       logger.warn?.(`the director plan failed (${e.message}); writing the script without it`);
     }
   }
-  const messages = buildStoryMessages({ catalog: narrowed, request, config, plan });
+  const messages = buildStoryMessages({ catalog: narrowed, request, config, plan, ragContext: singleRag });
   onProgress("writing", 0, "AI 编写剧本");
   const site = siteFor(narrowed);
   const maxLines = Number(request.maxLines ?? config.story.maxLines ?? 120);
@@ -523,7 +537,7 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, o
 // Three calls instead of one: cast -> dialogue (full persona prompts, selected cast only) -> storyboard. The repair
 // loop only asks for a new storyboard: the finished dialogue is restored verbatim after every merge. Every stage has
 // a fallback and reports into `stages`, so a caller can see which leg needed help.
-const generateStaged = async ({ llm, catalog, request, config, logger, signal, onProgress = () => {} }) => {
+const generateStaged = async ({ llm, catalog, request, config, logger, signal, retriever = null, onProgress = () => {} }) => {
   const runStartedAt = Date.now();
   const usages = [];
   const stages = [];
@@ -578,10 +592,25 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
     throw new StoryWriterError(`AI ${label}失败：${e.message}`, { cause: e, partial: e?.partial || null });
   };
 
+  // Pass A: Pre-Cast fast retrieval (0 extra LLM calls, capped <= 1500 chars)
+  let castRag = null;
+  if (retriever && request.prompt) {
+    try {
+      castRag = await retriever.retrieve({
+        prompt: request.prompt,
+        stage: "cast",
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`RAG Pass A (pre-cast) failed (${e.message}); continuing without pre-cast context`);
+    }
+  }
+
   onProgress("casting", 0.02, "AI 选角");
   let plan = null;
   try {
-    const answer = await ask(buildCastMessages({ catalog, request, config }), "cast");
+    const answer = await ask(buildCastMessages({ catalog, request, config, ragContext: castRag }), "cast");
     plan = normalizeCastPlan(extractJson(answer.content), { catalog, request, config });
     if (!plan) {
       markStageFailed("没有返回目录中的角色");
@@ -596,6 +625,27 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
   if (!plan) plan = fallbackCastPlan({ catalog, request, config });
   if (!plan.cast.length) throw new StoryWriterError("站点没有可用于选角的模型");
   if (request.title) plan.title = request.title;
+
+  // Pass B: Post-Cast multi-facet adaptive retrieval using Stage 1 cast, event, outline, and retrievalQueries
+  let dialogueRag = null;
+  if (retriever && request.prompt) {
+    try {
+      dialogueRag = await retriever.retrieve({
+        prompt: request.prompt,
+        stage: "dialogue",
+        cast: plan.cast,
+        event: plan.event,
+        outline: plan.outline,
+        location: plan.setting?.location || "",
+        retrievalQueries: plan.retrievalQueries,
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`RAG Pass B (post-cast) failed (${e.message}); continuing without dialogue canon context`);
+    }
+  }
+  void dialogueRag;
 
   onProgress("dialogue", 0.22, "AI 编写台词");
   const dialogueAnswer = await ask(buildDialogueMessages({ plan, catalog, request, config }), "dialogue")
