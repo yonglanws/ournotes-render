@@ -395,6 +395,21 @@ const combineUsage = (calls) => {
   return out;
 };
 
+const summarizeRag = ({ castRag = null, dialogueRag = null, singleRag = null } = {}) => {
+  const primary = dialogueRag || singleRag || castRag;
+  if (!primary) return null;
+  return {
+    mode: primary.mode,
+    model: primary.model,
+    selectedCount: primary.selectedCount,
+    totalChars: primary.totalChars,
+    charBudget: primary.charBudget,
+    topScore: primary.topScore,
+    latencyMs: (castRag?.latencyMs || 0) + (dialogueRag?.latencyMs || 0) + (singleRag?.latencyMs || 0),
+    ...(castRag && dialogueRag ? { castSelectedCount: castRag.selectedCount, castChars: castRag.totalChars } : {}),
+  };
+};
+
 const generateSingle = async ({ llm, catalog, request, config, logger, signal, retriever = null, onProgress = () => {} }) => {
   const startedAt = Date.now();
   const stages = [];
@@ -507,7 +522,11 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, r
           problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
         } else {
           logger.info?.(`script ok: ${lines} lines, ${parsed.script.cast.length} cast, ${warnings.length} warning(s)`);
-          return { script: parsed.script, doc, warnings, raw: answer.content, usage: answer.usage };
+          const ragMeta = summarizeRag({ singleRag });
+          return {
+            script: parsed.script, doc, warnings, raw: answer.content, usage: answer.usage,
+            ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: singleRag } : {}),
+          };
         }
       }
     }
@@ -645,11 +664,11 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
       logger.warn?.(`RAG Pass B (post-cast) failed (${e.message}); continuing without dialogue canon context`);
     }
   }
-  void dialogueRag;
-
   onProgress("dialogue", 0.22, "AI 编写台词");
-  const dialogueAnswer = await ask(buildDialogueMessages({ plan, catalog, request, config }), "dialogue")
-    .catch((e) => failed("台词生成", e));
+  const dialogueAnswer = await ask(
+    buildDialogueMessages({ plan, catalog, request, config, ragContext: dialogueRag }),
+    "dialogue",
+  ).catch((e) => failed("台词生成", e));
   const dialogueRaw = extractJson(dialogueAnswer.content);
   let dialogue = normalizeDialogue({ raw: dialogueRaw, plan, request, config });
   if (!dialogue) {
@@ -774,8 +793,10 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
     stageWarnings.push(`台词换行已按官方两行比例调整（合并 ${breakBalance.removed} 条，拆分 ${breakBalance.added} 条）`);
 
   onProgress("storyboard", 0.48, "AI 设计分镜");
-  let answer = await ask(buildStoryboardMessages({ plan, dialogue, catalog, request, config }), "storyboard")
-    .catch((e) => failed("分镜生成", e));
+  let answer = await ask(
+    buildStoryboardMessages({ plan, dialogue, catalog, request, config, ragContext: dialogueRag }),
+    "storyboard",
+  ).catch((e) => failed("分镜生成", e));
   let storyboard = extractJson(answer.content);
   let merged = mergeStagedScript({ plan, dialogue, storyboard, catalog, request, config });
   let doc = normalize(merged.doc, { catalog, request, config });
@@ -845,10 +866,12 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
           problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
         } else {
           const vd = await runVoiceDirection(doc, parsed.script);
+          const ragMeta = summarizeRag({ castRag, dialogueRag });
           logger.info?.(`script ok: ${lines} lines, ${plan.cast.length} cast, ${warnings.length} warning(s)`);
           return {
             script: vd.script, doc: vd.doc, warnings: [...stageWarnings, ...mergeWarnings, ...warnings], raw: answer.content,
             usage: combineUsage(usages), plan, dialogue, stages,
+            ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: dialogueRag || castRag } : {}),
             normalization: {
               pipeline: "staged", lineBreaks: lineBreakStats,
               direction: merged.normalization?.direction || null,
@@ -898,9 +921,11 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
       stageWarnings.push("分镜不可用，已退回默认走位与无动作演出");
       logger.warn?.("storyboard unusable after repairs; falling back to bare lines");
       const vd = await runVoiceDirection(bareDoc, parsed.script);
+      const ragMeta = summarizeRag({ castRag, dialogueRag });
       return {
         script: vd.script, doc: vd.doc, warnings: [...stageWarnings, ...bare.warnings], raw: answer.content,
         usage: combineUsage(usages), plan, dialogue, stages,
+        ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: dialogueRag || castRag } : {}),
         normalization: {
           pipeline: "staged", lineBreaks: lineBreakStats,
           direction: bare.normalization?.direction || null,

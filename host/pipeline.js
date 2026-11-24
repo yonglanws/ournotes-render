@@ -136,7 +136,7 @@ export class Pipeline {
     }
   }
 
-  async _synthesizeVoices({ script, catalog, req, signal, progress }) {
+  async _synthesizeVoices({ script, catalog, req, signal, progress, pairwiseAddress = null, jpExemplars = null }) {
     const ttsConfig = { ...this.config.tts, enabled: this.config.tts.enabled && req.tts,
                         translateForTts: this.config.llm.translateForTts };
     const lines = speakingLines(script, catalog);
@@ -146,6 +146,8 @@ export class Pipeline {
       voices = await synthesizeStory({
         script, catalog, config: ttsConfig, client: this.tts.client, voiceBook: this.tts.voiceBook, llm: this.llm,
         personas: this.config.story?.personas,
+        pairwiseAddress,
+        jpExemplars,
         signal, logger: this.logger, onProgress: (p, message) => progress("synthesizing", 0.25 + p * 0.3, message),
       });
     } else if (ttsConfig.enabled) {
@@ -219,7 +221,7 @@ export class Pipeline {
     const catalog = await this.catalog.catalog({ manifest: req.base });
     const siteDir = this.catalog.dir || this.config.paths.siteFormat;
     progress("writing", 0.03, req.script ? "校验剧本" : "AI 编写剧本");
-    let script, doc, warnings = [];
+    let script, doc, warnings = [], pairwiseAddress = null, jpExemplars = null;
     let warm = null;
     try {
       if (req.script) {
@@ -239,13 +241,15 @@ export class Pipeline {
         script = out.script;
         doc = out.doc;
         warnings = out.warnings || [];
+        pairwiseAddress = out.plan?.pairwiseAddress || null;
+        jpExemplars = (out.ragContext?.sections?.dialogueVoice || []).map((x) => x.jpText).filter(Boolean);
       }
 
       const prepAbort = createLinkedAbort(signal);
       let synthOut;
       try {
         const ttsPromise = this._synthesizeVoices({
-          script, catalog, req, signal: prepAbort.signal, progress,
+          script, catalog, req, signal: prepAbort.signal, progress, pairwiseAddress, jpExemplars,
         }).catch((e) => {
           prepAbort.abort(e);
           throw e;

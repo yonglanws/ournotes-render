@@ -395,7 +395,46 @@ export const fallbackCastPlan = ({ catalog, request, config }) => {
 // Pass 2: dialogue, with the full persona prompts of the selected cast only
 // ---------------------------------------------------------------------------
 
-export const buildDialogueMessages = ({ plan, catalog, request, config }) => {
+const formatUnderstandingBlock = (plan) => {
+  const parts = [];
+  const u = plan?.understanding;
+  if (u) {
+    const lines = [];
+    if (u.explicitRequests?.length) lines.push(`- 明示要求：${u.explicitRequests.join("；")}`);
+    if (u.implicitSubtext) lines.push(`- 潜台词与顾虑：${u.implicitSubtext}`);
+    if (u.relationshipDynamic) lines.push(`- 关系张力：${u.relationshipDynamic}`);
+    if (u.emotionalArc) lines.push(`- 情绪弧线：${u.emotionalArc}`);
+    if (u.canonHooks?.length) lines.push(`- 官方细节钩子：${u.canonHooks.join("；")}`);
+    if (u.avoidList?.length) lines.push(`- 避坑要求：${u.avoidList.join("；")}`);
+    if (lines.length) parts.push(`## 意图与关系理解\n${lines.join("\n")}`);
+  }
+  const addrs = Array.isArray(plan?.pairwiseAddress) ? plan.pairwiseAddress : [];
+  if (addrs.length) {
+    const nameOf = new Map((plan.cast || []).map((c) => [c.id, c.name]));
+    const rows = addrs.map((a) => {
+      const fromName = nameOf.get(a.from) || a.from;
+      const toName = nameOf.get(a.to) || a.to;
+      return `- ${fromName} → ${toName}：${a.zh || a.ja}${a.ja && a.zh ? `（日文：${a.ja}）` : ""}`;
+    });
+    parts.push(`## 角色互称（严格遵守，不要混用）\n${rows.join("\n")}`);
+  }
+  return parts.length ? `\n${parts.join("\n\n")}\n` : "";
+};
+
+const formatWorldviewCues = (ragContext, maxChars = 600) => {
+  const lore = ragContext?.sections?.worldviewLore;
+  if (!Array.isArray(lore) || !lore.length) return "";
+  let out = "";
+  for (const item of lore) {
+    const t = String(item?.text || "").trim();
+    if (!t) continue;
+    if (out && out.length + t.length + 2 > maxChars) break;
+    out = out ? `${out}\n\n${t}` : t;
+  }
+  return out ? `\n## 地点与设定提示（仅作道具/氛围参考）\n${out}\n` : "";
+};
+
+export const buildDialogueMessages = ({ plan, catalog, request, config, ragContext = null }) => {
   const language = request.language || catalog.language;
   const index = modelIndex(catalog);
   const castLines = plan.cast.map((c) => {
@@ -446,6 +485,11 @@ export const buildDialogueMessages = ({ plan, catalog, request, config }) => {
     ],
   };
 
+  const understandingBlock = formatUnderstandingBlock(plan);
+  const ragBlock = ragContext?.promptBlock
+    ? `\n${ragContext.promptBlock}\n（提示：只学习称呼、断句、潜台词与互动节奏，严禁照抄原句或复述原事件。）\n`
+    : "";
+
   return [
     {
       role: "system",
@@ -454,6 +498,7 @@ export const buildDialogueMessages = ({ plan, catalog, request, config }) => {
         "这是多轮写作的第二轮：只写台词稿——谁在第几句说什么。",
         "不要写动作、表情、镜头、舞台、BGM 或旁白式描写；这些由第三轮分镜决定。",
         "台词稿会被逐字使用，分镜不会改一个字，所以这一轮只把“话”写对。只输出一个 JSON 对象。",
+        "严禁 AI 说教腔与心理咨询式台词（如「其实我一直想说」「谢谢你总是这么温柔」「我终于明白了」「不管发生什么都在一起」）；用具体物件、停顿、打断和未说完的话展现情绪。",
         config.llm?.systemPrompt || "",
       ].filter(Boolean).join("\n"),
     },
@@ -466,7 +511,7 @@ ${plan.logline ? `一句话：${plan.logline}` : ""}
 ${plan.setting?.location ? `地点：${plan.setting.location}` : ""}
 出场角色：
 ${castBlock(plan)}
-
+${understandingBlock}${ragBlock}
 ## 大纲（参考，不必逐条对应）
 ${outline}
 
@@ -728,7 +773,7 @@ const storyboardExample = ({ plan, dialogue, catalog }) => {
   return { beats };
 };
 
-export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, config, planNotes = "" }) => {
+export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, config, planNotes = "", ragContext = null }) => {
   const index = modelIndex(catalog);
   const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
   const queryText = [request.prompt, plan.event, plan.logline, plan.setting?.location].filter(Boolean).join(" ");
@@ -798,8 +843,10 @@ export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, conf
 小事件：${plan.event || request.prompt || "一段日常对话。"}
 ${plan.logline ? `一句话：${plan.logline}` : ""}
 整体情绪：${plan.tone || "温暖日常"}
+${plan.understanding?.emotionalArc ? `情绪弧线：${plan.understanding.emotionalArc}` : ""}
 出场角色：
 ${castBlock(plan)}
+${formatWorldviewCues(ragContext, 600)}
 
 ## 官方节奏（30 部官方样本：8 部本地章节 + 22 部双人友情戏）
 - 台词：整条台词常见 1~${OFFICIAL_TARGETS.lineCharsP90} 字（均值 ${fixed(OFFICIAL_TARGETS.lineCharsMean, 1)} 字、p90 ${OFFICIAL_TARGETS.lineCharsP90} 字），换行片段均值 ${fixed(OFFICIAL_TARGETS.segmentCharsMean, 1)} 字；约 ${pct(OFFICIAL_TARGETS.twoLineShare)}% 两行，三行以上不足 1%；2~6 字短反应约 ${pct(OFFICIAL_TARGETS.shortShare)}%。
@@ -1986,6 +2033,8 @@ export const buildVoiceDirectionMessages = ({ plan, doc, request = {}, config = 
 小事件：${plan?.event || request.prompt || "一段日常对话。"}
 ${plan?.logline ? `一句话：${plan.logline}` : ""}
 整体情绪：${plan?.tone || "温暖日常"}
+${plan?.understanding?.emotionalArc ? `情绪弧线：${plan.understanding.emotionalArc}` : ""}
+${plan?.understanding?.relationshipDynamic ? `关系张力：${plan.understanding.relationshipDynamic}` : ""}
 出场角色：
 ${plan ? castBlock(plan) : "(未提供)"}
 

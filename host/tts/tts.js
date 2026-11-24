@@ -537,7 +537,7 @@ const personaHintFor = (line, personas) => {
 };
 
 export const translateLines = async ({ llm, texts, lines = null, from, to, signal, logger,
-                                       provider = "", personas = null }) => {
+                                       provider = "", personas = null, pairwiseAddress = null, jpExemplars = null }) => {
   const inputTexts = Array.isArray(texts) ? texts : (Array.isArray(lines) ? lines.map((l) => l.text) : []);
   if (!llm?.available || !inputTexts.length) return inputTexts;
   const hasContext = Array.isArray(lines) && lines.length === inputTexts.length;
@@ -562,6 +562,31 @@ export const translateLines = async ({ llm, texts, lines = null, from, to, signa
     "Return ONLY a JSON array of strings, one translation per input line, same order and count. Do not include speaker names, brackets, numbering, explanations, or markdown.",
     "Match each speaker's register, tone, politeness, and emotional direction when provided in brackets.",
   ];
+  if (Array.isArray(pairwiseAddress) && pairwiseAddress.length) {
+    const addrRows = pairwiseAddress
+      .filter((a) => a && a.from && a.to && (a.ja || a.zh))
+      .slice(0, 10)
+      .map((a) => `- ${a.from} -> ${a.to}: ${a.ja || a.zh}`)
+      .join("\n");
+    if (addrRows) {
+      rules.push(`Enforce these character pairwise address / honorific anchors:\n${addrRows}`);
+    }
+  }
+  if (Array.isArray(jpExemplars) && jpExemplars.length && langBase(to) === "ja") {
+    let budget = 500;
+    const samples = [];
+    for (const ex of jpExemplars) {
+      const s = String(typeof ex === "string" ? ex : (ex?.jpText || ex?.text || "")).trim();
+      if (!s) continue;
+      if (samples.length && s.length > budget) break;
+      samples.push(s.slice(0, budget));
+      budget -= s.length;
+      if (samples.length >= 2 || budget <= 60) break;
+    }
+    if (samples.length) {
+      rules.push(`Official Japanese voice-register reference (for pronouns/cadence only; never copy lines):\n${samples.join("\n---\n")}`);
+    }
+  }
   if (isIrodoriJa) {
     rules.push(
       "Output natural Japanese acting text suitable for Irodori-TTS. Optionally place 0-1 curated inline emoji at a natural clause boundary when it genuinely enhances vocal acting: 🤭 (chuckle), 😮‍💨 (sigh), 😮 (gasp), 🌬️ (panting), 😭 (sob), 🥺 (trembling), 😰 (flustered), 😆 (joy), 😊 (warm), 😠 (angry), 😲 (surprised), 🫣 (shy), 😌 (relieved), 😏 (teasing), 🫶 (gentle), ⏸️ (pause), 👂 (whisper). NEVER use ASMR emojis (🥵, 👅, 💋, 😴, 🥤, 🥴, 👃).",
@@ -674,7 +699,8 @@ export const speakingLines = (script, catalog) => {
 // and which speakers were left silent. That is what makes a missing reference audio visible in the API result instead
 // of only in a log line.
 export const synthesizeStory = async ({ script, catalog, config, client, voiceBook, llm, signal, logger,
-                                        personas = null, onProgress = () => {} }) => {
+                                        personas = null, pairwiseAddress = null, jpExemplars = null,
+                                        onProgress = () => {} }) => {
   const lines = speakingLines(script, catalog);
   const result = new Map();
   const report = {
@@ -709,6 +735,8 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
     const outTexts = await translateLines({
       llm, texts: subTexts, lines: subLines, from, to, signal, logger, provider,
       personas: personas || config.personas || null,
+      pairwiseAddress,
+      jpExemplars,
     });
     for (let k = 0; k < needsTranslateIdx.length; k++) texts[needsTranslateIdx[k]] = outTexts[k];
     translated = true;
