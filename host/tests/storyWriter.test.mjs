@@ -1661,3 +1661,99 @@ test("voiceDirection prompt aligns with Live2D expressions, normalizer caps spec
   const empty = normalizeVoiceDirection({ raw: null, doc });
   assert.equal(empty.applied, 0);
 });
+
+test("staged pipeline runs Pass A/B adaptive RAG, grounds stages, attaches meta.rag, and runs surgical dialogue polish", async () => {
+  const ragCalls = [];
+  const fakeRetriever = {
+    async retrieve(req) {
+      ragCalls.push(req);
+      if (req.stage === "cast") {
+        return {
+          mode: "hybrid", model: "bge-m3", queries: [req.prompt],
+          candidateCount: 4, selectedCount: 1, totalChars: 48, charBudget: 1500, topScore: 0.72, latencyMs: 5,
+          sections: { canonPlot: [{ text: "[官方设定] 放学后的教室经常下雨。" }], dialogueVoice: [], worldviewLore: [] },
+          promptBlock: "## 官方剧情与设定参考（仅作事实、关系与口吻参考，严禁照抄原句或复述原剧情）\n### 相关官方剧情与事件参考\n[官方设定] 放学后的教室经常下雨。",
+        };
+      }
+      return {
+        mode: "hybrid", model: "bge-m3", queries: [req.prompt],
+        candidateCount: 6, selectedCount: 2, totalChars: 96, charBudget: 1800, topScore: 0.78, latencyMs: 8,
+        sections: {
+          canonPlot: [],
+          dialogueVoice: [{ text: "[雨天样本 | 灯, 爽世]\n灯: ……伞忘带了。\n爽世: 一起撑吧。" }],
+          worldviewLore: [{ text: "[教室设定] 窗边放着吉他盒。" }],
+        },
+        promptBlock: "## 官方剧情与设定参考（仅作事实、关系与口吻参考，严禁照抄原句或复述原剧情）\n### 角色口吻与互动对白样本\n[雨天样本 | 灯, 爽世]\n灯: ……伞忘带了。\n爽世: 一起撑吧。",
+      };
+    },
+  };
+
+  const castWithUnderstanding = {
+    ...CAST_DOC,
+    understanding: {
+      explicitRequests: ["放学后教室躲雨"],
+      implicitSubtext: "两人都想多留一会儿",
+      relationshipDynamic: "轻微拘谨但互相关心",
+      emotionalArc: "沉默试探 -> 轻微放松 -> 自然同行",
+      canonHooks: ["RiNG 排练后的雨天"],
+      avoidList: ["避免说教总结"],
+    },
+    pairwiseAddress: [{ from: "b", to: "a", zh: "小灯", ja: "燈ちゃん" }],
+    retrievalQueries: { plot: "放学后下雨教室", voice: "灯 爽世 日常对话", worldview: "教室吉他盒" },
+  };
+  const clicheDialogue = {
+    title: "雨",
+    lines: [
+      { say: "a", text: "（低头轻笑）其实我一直想说，谢谢你总是这么温柔。" },
+      { say: "b", text: "嗯。" },
+      { narrate: "窗外的雨声很轻。" },
+    ],
+  };
+
+  const calls = [];
+  const llm = {
+    available: true,
+    async json(messages, opts = {}) {
+      calls.push({ label: opts.label, temperature: opts.temperature, text: messages.map((m) => m.content).join("\n") });
+      if (opts.label === "cast") return { content: JSON.stringify(castWithUnderstanding) };
+      if (opts.label === "dialogue") return { content: JSON.stringify(clicheDialogue) };
+      if (opts.label === "dialogue-polish") {
+        return { content: JSON.stringify({ replacements: [{ id: "l1", text: "……雨还没停，谢谢你陪我等。" }] }) };
+      }
+      if (opts.label === "storyboard") return { content: JSON.stringify(STORYBOARD_DOC) };
+      return { content: JSON.stringify(VOICE_DIRECTION_DOC) };
+    },
+  };
+
+  const out = await generateScript({
+    llm, catalog: CATALOG, request: { prompt: "放学后在教室躲雨", language: "zh-Hans" },
+    config: STAGED_CONFIG, retriever: fakeRetriever, logger: quietLogger(),
+  });
+
+  assert.equal(ragCalls.length, 2, "Pass A (cast) and Pass B (dialogue) both ran");
+  assert.equal(ragCalls[0].stage, "cast");
+  assert.equal(ragCalls[1].stage, "dialogue");
+  assert.deepEqual(ragCalls[1].retrievalQueries, castWithUnderstanding.retrievalQueries);
+
+  const castCall = calls.find((c) => c.label === "cast");
+  const dialogueCall = calls.find((c) => c.label === "dialogue");
+  const polishCall = calls.find((c) => c.label === "dialogue-polish");
+  const storyboardCall = calls.find((c) => c.label === "storyboard");
+  const vdCall = calls.find((c) => c.label === "voice-direction");
+
+  assert.match(castCall.text, /放学后的教室经常下雨/, "Pass A RAG grounded cast stage");
+  assert.match(dialogueCall.text, /一起撑吧/, "Pass B RAG grounded dialogue stage");
+  assert.match(dialogueCall.text, /小灯/, "pairwiseAddress injected into dialogue stage");
+  assert.ok(polishCall, "surgical dialogue-polish triggered on cliche line");
+  assert.equal(polishCall.temperature, 0.35);
+  assert.match(storyboardCall.text, /窗边放着吉他盒/, "storyboard receives worldviewLore cues");
+  assert.doesNotMatch(storyboardCall.text, /一起撑吧/, "storyboard stays lean without raw dialogue exemplars");
+  assert.match(vdCall.text, /沉默试探 -> 轻微放松/, "voiceDirection receives emotionalArc");
+
+  assert.equal(out.doc.beats[1].text.replace(/\n/g, ""), "……雨还没停，谢谢你陪我等。", "polished line replaced cliche draft");
+  assert.equal(out.normalization.dialogueLint.before, 2);
+  assert.equal(out.normalization.dialogueLint.after, 0);
+  assert.equal(out.normalization.dialogueLint.polished, true);
+  assert.equal(out.meta.rag.mode, "hybrid");
+  assert.equal(out.meta.rag.selectedCount, 2);
+});

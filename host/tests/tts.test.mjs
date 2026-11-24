@@ -611,4 +611,27 @@ test("synthesizeStory uses beat-level Harness voice direction and context-aware 
     texts: ["你好"], from: "zh", to: "ja", logger: quietLogger(),
   });
   assert.deepEqual(fallback, ["你好"]);
+
+  // translateLines injects pairwiseAddress (JP honorifics) and official JP voice exemplars when provided
+  let capturedSys = "";
+  const grounded = await translateLines({
+    llm: {
+      available: true,
+      async json(messages) {
+        capturedSys = messages[0].content;
+        return { content: JSON.stringify(["燈ちゃん、帰ろう。"]) };
+      },
+    },
+    texts: ["小灯，我们回去吧。"],
+    lines: [{ speakerName: "爽世", emotion: "温柔" }],
+    from: "zh",
+    to: "ja",
+    provider: "irodori",
+    pairwiseAddress: [{ from: "soyo", to: "tomori", zh: "小灯", ja: "燈ちゃん" }],
+    jpExemplars: ["[雨夜 | 爽世, 燈]\n爽世: 燈ちゃん、無理しないでね。"],
+    logger: quietLogger(),
+  });
+  assert.deepEqual(grounded, ["燈ちゃん、帰ろう。"]);
+  assert.match(capturedSys, /soyo -> tomori: 燈ちゃん/);
+  assert.match(capturedSys, /無理しないでね/);
 });
