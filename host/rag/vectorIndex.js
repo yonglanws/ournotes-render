@@ -1,8 +1,8 @@
-// Zero-dependency PJSK v1 `sq8_sym` binary vector codec and incremental `chunkHash` disk cache.
+// Zero-dependency Our Notes `sq8_sym` binary vector codec and domain-isolated incremental `chunkHash` disk cache.
 //
-// Binary format (`vectors.sq8.bin` & `embed-cache.sq8.bin`, compatible with `sekai-story-search`):
+// Binary format (`vectors.sq8.bin` & `embed-cache.sq8.bin`):
 //   Header (16 bytes LE):
-//     0..4   ASCII "PJSK"
+//     0..4   ASCII "ONV1" (Our Notes Vector v1)
 //     4..6   uint16 version = 1
 //     6..8   uint16 quant_type = 2 (`sq8_sym`)
 //     8..12  uint32 count (N)
@@ -12,13 +12,20 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export const SQ8_MAGIC = "PJSK";
+export const RAG_DOMAIN = "ournotes";
+export const SQ8_MAGIC = "ONV1";
 export const SQ8_VERSION = 1;
 export const SQ8_QUANT_TYPE = 2;
 const HEADER_BYTES = 16;
 
 export const modelSlugOf = (model) =>
-  String(model || "bge-m3").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "bge-m3";
+  String(model || "qwen3-embedding-8b").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "qwen3-embedding-8b";
+
+export const cacheSubdirName = ({ domain = RAG_DOMAIN, model = "qwen3-embedding-8b", dims = 0 } = {}) => {
+  const dom = String(domain || RAG_DOMAIN).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "") || RAG_DOMAIN;
+  const slug = modelSlugOf(model);
+  return dims > 0 ? `${dom}-${slug}-${dims}d` : `${dom}-${slug}`;
+};
 
 export const l2Normalize = (vec) => {
   const out = vec instanceof Float32Array ? new Float32Array(vec.length) : Float32Array.from(vec);
@@ -141,25 +148,24 @@ const atomicWriteFile = (filePath, content) => {
   fs.renameSync(tmp, filePath);
 };
 
-// Incremental `chunkHash`-keyed SQ8 disk cache. Reuses unchanged chunk vectors bit-for-bit across runs.
+// Incremental `chunkHash`-keyed SQ8 disk cache isolated by `<domain>-<modelSlug>-<dims>d/`.
 export class Sq8VectorStore {
-  constructor({ cacheDir, model, dims = 0, logger = console } = {}) {
+  constructor({ cacheDir, model = "qwen3-embedding-8b", dims = 0, domain = RAG_DOMAIN, logger = console } = {}) {
     this.cacheDir = String(cacheDir || "");
-    this.model = String(model || "bge-m3");
+    this.model = String(model || "qwen3-embedding-8b");
     this.dims = Number(dims || 0);
+    this.domain = String(domain || RAG_DOMAIN);
     this.logger = logger;
     this._hashes = [];
     this._hashToRow = new Map();
     this._scales = [];
-    this._rows = []; // Int8Array[] per row for cheap incremental append
+    this._rows = [];
     this._dirty = false;
   }
 
   get dir() {
     if (!this.cacheDir) return "";
-    const slug = modelSlugOf(this.model);
-    const suffix = this.dims > 0 ? `${slug}-${this.dims}d` : slug;
-    return path.join(this.cacheDir, suffix);
+    return path.join(this.cacheDir, cacheSubdirName({ domain: this.domain, model: this.model, dims: this.dims }));
   }
 
   get size() {
@@ -208,6 +214,7 @@ export class Sq8VectorStore {
     if (!fs.existsSync(indexFile) || !fs.existsSync(binFile)) return false;
     try {
       const meta = JSON.parse(fs.readFileSync(indexFile, "utf8"));
+      if (meta.domain && meta.domain !== this.domain) return false;
       if (meta.model !== this.model || !Array.isArray(meta.hashes)) return false;
       const decoded = decodeSq8Binary(fs.readFileSync(binFile));
       if (decoded.count !== meta.hashes.length) return false;
@@ -248,6 +255,7 @@ export class Sq8VectorStore {
     });
     const meta = {
       schemaVersion: 1,
+      domain: this.domain,
       model: this.model,
       dims: this.dims,
       quant: "sq8_sym",
@@ -262,12 +270,13 @@ export class Sq8VectorStore {
   }
 }
 
-export const saveFullSq8Index = (dir, { model, dims, corpusFingerprint = "", chunks, scales, data }) => {
+export const saveFullSq8Index = (dir, { domain = RAG_DOMAIN, model, dims, corpusFingerprint = "", chunks, scales, data }) => {
   const count = chunks.length;
   const bin = encodeSq8Rows({ scales, data, count, dims });
   const jsonl = chunks.map((c) => JSON.stringify(c)).join("\n") + (chunks.length ? "\n" : "");
   const meta = {
     schemaVersion: 1,
+    domain,
     model,
     dims,
     quant: "sq8_sym",
@@ -280,12 +289,13 @@ export const saveFullSq8Index = (dir, { model, dims, corpusFingerprint = "", chu
   atomicWriteFile(path.join(dir, "index.meta.json"), JSON.stringify(meta, null, 2));
 };
 
-export const loadFullSq8Index = (dir, { model, dims = 0, corpusFingerprint = "" } = {}) => {
+export const loadFullSq8Index = (dir, { domain = RAG_DOMAIN, model, dims = 0, corpusFingerprint = "" } = {}) => {
   const metaFile = path.join(dir, "index.meta.json");
   const binFile = path.join(dir, "vectors.sq8.bin");
   if (!fs.existsSync(metaFile) || !fs.existsSync(binFile)) return null;
   try {
     const meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    if (meta.domain && meta.domain !== domain) return null;
     if (meta.model !== model) return null;
     if (dims > 0 && meta.dims !== dims) return null;
     if (corpusFingerprint && meta.corpusFingerprint && meta.corpusFingerprint !== corpusFingerprint) return null;

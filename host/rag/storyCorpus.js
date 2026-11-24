@@ -1,7 +1,8 @@
-// Local canon corpus loader for Ournotes RAG:
-//   - Official episodes (`output/_official-sample/*/episode.json`, `resources/site/stories/*.json`, extra `localDirs`)
+// Local BanG Dream! Our Notes canon corpus loader (strictly `domain: "ournotes"` ONLY):
+//   - Official episodes (`output/_official-sample/*/episode.json`, extra `localDirs`)
+//   - Site story manifests (`resources/site/stories/*.json` -> safely resolves `files["episode.json"].asset`)
 //   - Full persona / worldview markdown sheets from `story.personaDirs` and inline `story.personas`
-//   - Optional `sekai-story-search`-compatible `.jsonl` / `.jsonl.br` corpora (native `node:zlib` brotli)
+//   - Optional Ournotes `.jsonl` / `.jsonl.br` corpora (native `node:zlib` brotli), rejecting any foreign-domain data
 //
 // Dialogue episodes are chunked into 8-line sliding windows (stride 6, 2-line overlap) with deterministic
 // `chunkHash = sha256(text).slice(0, 32)` for bit-for-bit incremental SQ8 vector reuse.
@@ -9,9 +10,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { RAG_DOMAIN } from "./vectorIndex.js";
 
 export const WINDOW_LINES = 8;
 export const WINDOW_STRIDE = 6;
+
+const FOREIGN_PATH_RE = /(?:pjsk\.moe|sekai-story-search|unitstory|cn_actionsets|cn_events|cn_stories|jp_new_stories)/i;
 
 const sha256Hex = (s) => crypto.createHash("sha256").update(String(s || "")).digest("hex");
 export const hashChunkText = (text) => sha256Hex(text).slice(0, 32);
@@ -33,10 +37,10 @@ const LANG_FIELD_ORDER = {
   ko: ["korean", "japanese", "simplifiedChinese", "traditionalChinese", "english"],
 };
 
-const pickTextField = (entry, language = "zh-Hans") => {
+export const pickLocalizedText = (entry, language = "zh-Hans") => {
   if (!entry) return "";
   if (typeof entry === "string") return stripRichTags(entry);
-  if (typeof entry !== "object") return "";
+  if (typeof entry !== "object" || Array.isArray(entry)) return "";
   const order = LANG_FIELD_ORDER[String(language || "zh-Hans").toLowerCase()] || LANG_FIELD_ORDER["zh-hans"];
   for (const key of order) {
     if (typeof entry[key] === "string" && entry[key].trim()) return stripRichTags(entry[key]);
@@ -54,11 +58,23 @@ const pickJapaneseField = (entry) => {
 
 const uniqueStrings = (list) => [...new Set((list || []).map((x) => String(x || "").trim()).filter(Boolean))];
 
+export const isForeignDomainPath = (filePath) => FOREIGN_PATH_RE.test(String(filePath || ""));
+
+export const isForeignDomainObject = (obj) => {
+  if (!obj || typeof obj !== "object") return false;
+  if (typeof obj.domain === "string" && obj.domain.trim() && obj.domain.trim().toLowerCase() !== RAG_DOMAIN) {
+    return true;
+  }
+  // Reject non-Ournotes story schemas that carry `Snippets` + `TalkData` arrays.
+  if (Array.isArray(obj.Snippets) && Array.isArray(obj.TalkData)) return true;
+  return false;
+};
+
 /**
  * Chunk an Ournotes `episode.json` object into 8-line sliding windows (stride 6).
  */
 export const chunkEpisodeJson = (episode, { storyId = "", story = "", ep = "", scenarioId = "", language = "zh-Hans" } = {}) => {
-  if (!episode || typeof episode !== "object") return [];
+  if (!episode || typeof episode !== "object" || isForeignDomainObject(episode)) return [];
   const commands = Array.isArray(episode.commands) ? episode.commands : [];
   const textTable = (episode.text && typeof episode.text === "object")
     ? episode.text
@@ -71,12 +87,12 @@ export const chunkEpisodeJson = (episode, { storyId = "", story = "", ep = "", s
     if (!cmd || typeof cmd !== "object") continue;
     const type = String(cmd.cmd || cmd.CommandName || "");
     if (type === "Location") {
-      const loc = pickTextField(textTable[cmd.AdvTextID], language);
+      const loc = pickLocalizedText(textTable[cmd.AdvTextID], language);
       if (loc) currentLocation = loc;
       continue;
     }
     if (type !== "Talk") continue;
-    const body = pickTextField(textTable[cmd.AdvTextID], language);
+    const body = pickLocalizedText(textTable[cmd.AdvTextID], language);
     if (!body) continue;
     const speaker = stripRichTags(cmd.TargetName || cmd.SpeakerName || cmd.CharacterName || "") || "旁白";
     const jpBody = pickJapaneseField(textTable[cmd.AdvTextID]);
@@ -85,7 +101,8 @@ export const chunkEpisodeJson = (episode, { storyId = "", story = "", ep = "", s
   if (!rows.length) return [];
 
   const sid = scenarioId || storyId || "episode";
-  const label = story || currentLocation || sid;
+  const resolvedStory = pickLocalizedText(story, language);
+  const label = resolvedStory || currentLocation || sid;
   const chunks = [];
   for (let start = 0; start < rows.length; start += WINDOW_STRIDE) {
     const slice = rows.slice(start, start + WINDOW_LINES);
@@ -100,6 +117,7 @@ export const chunkEpisodeJson = (episode, { storyId = "", story = "", ep = "", s
     const lineEnd = start + slice.length - 1;
     chunks.push({
       id: `${sid}:${lineStart}-${lineEnd}`,
+      domain: RAG_DOMAIN,
       chunkHash: hashChunkText(text),
       sourceKind: chars.length >= 2 ? "dialogue_voice" : "canon_story",
       storyId: storyId || sid,
@@ -138,7 +156,6 @@ export const chunkPersonaMarkdown = (persona, { maxChunkChars = 650 } = {}) => {
     const content = /^#{1,3}\s+/.test(lines[0]) ? lines.slice(1).join("\n").trim() : trimmed;
     if (!content) continue;
 
-    // Split overly long sections cleanly by paragraphs.
     const paras = content.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
     let buf = "";
     const flush = () => {
@@ -146,6 +163,7 @@ export const chunkPersonaMarkdown = (persona, { maxChunkChars = 650 } = {}) => {
       const text = `[${name} · ${heading}]\n${buf}`;
       chunks.push({
         id: `persona:${name}:${seq}`,
+        domain: RAG_DOMAIN,
         chunkHash: hashChunkText(text),
         sourceKind: "worldview_lore",
         storyId: `persona:${name}`,
@@ -173,9 +191,10 @@ export const chunkPersonaMarkdown = (persona, { maxChunkChars = 650 } = {}) => {
 };
 
 /**
- * Load a `sekai-story-search`-compatible `.jsonl` or `.jsonl.br` file.
+ * Load an Ournotes `.jsonl` or `.jsonl.br` corpus file, rejecting foreign-domain files/records.
  */
 export const loadJsonlCorpusFile = (filePath) => {
+  if (isForeignDomainPath(filePath)) return [];
   const rawBuf = fs.readFileSync(filePath);
   const utf8 = filePath.endsWith(".br")
     ? zlib.brotliDecompressSync(rawBuf).toString("utf8")
@@ -187,18 +206,21 @@ export const loadJsonlCorpusFile = (filePath) => {
     if (!line) continue;
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
+    if (isForeignDomainObject(obj)) continue;
     const text = String(obj.text || "").trim();
     if (!text) continue;
     const chars = uniqueStrings(Array.isArray(obj.chars) ? obj.chars : []);
-    const type = String(obj.type || "event");
+    const type = String(obj.type || "episode");
     const sourceKind = obj.sourceKind
       || (type === "talk" || type === "self" ? "dialogue_voice" : "canon_story");
+    const storyLabel = pickLocalizedText(obj.story || obj.title, "zh-Hans");
     chunks.push({
       id: String(obj.id || `${path.basename(filePath)}:${i}`),
+      domain: RAG_DOMAIN,
       chunkHash: String(obj.chunkHash || obj.chunk_hash || hashChunkText(text)),
       sourceKind,
       storyId: String(obj.storyId || obj.story_id || obj.scenarioId || obj.scenario_id || path.basename(filePath)),
-      story: String(obj.story || obj.title || ""),
+      story: storyLabel,
       ep: String(obj.ep || ""),
       scenarioId: String(obj.scenarioId || obj.scenario_id || obj.storyId || obj.story_id || path.basename(filePath)),
       type,
@@ -213,15 +235,46 @@ export const loadJsonlCorpusFile = (filePath) => {
 };
 
 const safeReadJson = (filePath) => {
-  try { return JSON.parse(fs.readFileSync(filePath, "utf8")); } catch { return null; }
+  try {
+    const raw = fs.readFileSync(filePath);
+    if (filePath.endsWith(".br")) return JSON.parse(zlib.brotliDecompressSync(raw).toString("utf8"));
+    if (filePath.endsWith(".gz")) return JSON.parse(zlib.gunzipSync(raw).toString("utf8"));
+    return JSON.parse(raw.toString("utf8"));
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Resolve an Ournotes site story manifest (`{ advId, files: { "episode.json": { asset: "assets/<hash>.json" } } }`)
+ * against its site root with strict path containment.
+ */
+export const resolveSiteManifestEpisode = (manifestData, manifestPath) => {
+  const assetRel = manifestData?.files?.["episode.json"]?.asset
+    || (typeof manifestData?.episode === "string" ? manifestData.episode : "");
+  if (!assetRel || typeof assetRel !== "string") return null;
+  const manifestDir = path.dirname(path.resolve(manifestPath));
+  // Manifest lives at `<siteRoot>/stories/<id>.json`; try `<siteRoot>` then `<manifestDir>`.
+  const candidateRoots = [path.dirname(manifestDir), manifestDir];
+  for (const root of candidateRoots) {
+    const resolvedRoot = path.resolve(root);
+    const resolvedAsset = path.resolve(resolvedRoot, assetRel);
+    if (resolvedAsset !== resolvedRoot && !resolvedAsset.startsWith(resolvedRoot + path.sep)) continue;
+    if (!fs.existsSync(resolvedAsset)) continue;
+    const ep = safeReadJson(resolvedAsset);
+    if (ep && Array.isArray(ep.commands)) return ep;
+  }
+  return null;
 };
 
 const collectEpisodeFilesFromDir = (dir, out, depth = 0) => {
   if (depth > 3 || !dir || !fs.existsSync(dir)) return;
+  if (isForeignDomainPath(dir)) return;
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
+    if (isForeignDomainPath(full)) continue;
     if (entry.isDirectory()) {
       collectEpisodeFilesFromDir(full, out, depth + 1);
     } else if (entry.isFile()) {
@@ -235,10 +288,10 @@ const collectEpisodeFilesFromDir = (dir, out, depth = 0) => {
 };
 
 /**
- * Discover and load all configured local Ournotes canon corpora:
+ * Discover and load all configured local Ournotes canon corpora (strictly `domain: "ournotes"`):
  * - `output/_official-sample/<advId>/episode.json`
- * - `resources/site/stories/*.json` (when they contain commands/text)
- * - any `localDirs` (supports `episode.json`, `*.json`, `*.jsonl`, `*.jsonl.br`, `*.md`)
+ * - `resources/site/stories/*.json` (resolves site manifests via `files["episode.json"].asset`)
+ * - any `localDirs` (supports `episode.json`, site manifests, `*.jsonl`, `*.jsonl.br`)
  * - full persona/lore markdowns from `personas`
  */
 export const loadOurnotesCorpus = ({
@@ -255,8 +308,9 @@ export const loadOurnotesCorpus = ({
   const seenHashes = new Set();
   const pushChunk = (c) => {
     if (!c || !c.text || seenHashes.has(c.chunkHash)) return;
+    if (c.domain && c.domain !== RAG_DOMAIN) return;
     seenHashes.add(c.chunkHash);
-    chunks.push(c);
+    chunks.push(c.domain ? c : { ...c, domain: RAG_DOMAIN });
   };
 
   const candidateFiles = [];
@@ -270,7 +324,7 @@ export const loadOurnotesCorpus = ({
     }
   }
   for (const dir of localDirs || []) {
-    if (!dir || !fs.existsSync(dir)) continue;
+    if (!dir || !fs.existsSync(dir) || isForeignDomainPath(dir)) continue;
     const stat = fs.statSync(dir);
     if (stat.isFile()) candidateFiles.push(dir);
     else collectEpisodeFilesFromDir(dir, candidateFiles);
@@ -279,20 +333,24 @@ export const loadOurnotesCorpus = ({
   const seenFiles = new Set();
   for (const filePath of candidateFiles) {
     const abs = path.resolve(filePath);
-    if (seenFiles.has(abs)) continue;
+    if (seenFiles.has(abs) || isForeignDomainPath(abs)) continue;
     seenFiles.add(abs);
     try {
       if (abs.endsWith(".jsonl") || abs.endsWith(".jsonl.br")) {
         for (const c of loadJsonlCorpusFile(abs)) pushChunk(c);
       } else if (abs.endsWith(".json")) {
         const data = safeReadJson(abs);
-        if (!data || typeof data !== "object") continue;
-        const epObj = Array.isArray(data.commands) ? data : (data.episode && Array.isArray(data.episode.commands) ? data.episode : null);
-        if (!epObj) continue;
+        if (!data || typeof data !== "object" || isForeignDomainObject(data)) continue;
+        const epObj = Array.isArray(data.commands)
+          ? data
+          : (data.episode && Array.isArray(data.episode.commands)
+            ? data.episode
+            : resolveSiteManifestEpisode(data, abs));
+        if (!epObj || isForeignDomainObject(epObj)) continue;
         const parentName = path.basename(path.dirname(abs));
         const baseName = path.basename(abs, ".json");
-        const scenarioId = baseName === "episode" ? parentName : baseName;
-        const storyTitle = String(data.title || data.storyTitle || scenarioId);
+        const scenarioId = baseName === "episode" ? parentName : String(data.advId || baseName);
+        const storyTitle = pickLocalizedText(data.title || data.storyTitle || epObj.title, language) || scenarioId;
         for (const c of chunkEpisodeJson(epObj, { storyId: scenarioId, story: storyTitle, scenarioId, language })) {
           pushChunk(c);
         }
@@ -313,7 +371,7 @@ export const loadOurnotesCorpus = ({
 
 export const computeCorpusFingerprint = (chunks) => {
   const h = crypto.createHash("sha256");
-  h.update(String(chunks.length));
+  h.update(`${RAG_DOMAIN}|${chunks.length}`);
   for (const c of chunks) {
     h.update("|");
     h.update(c.chunkHash);
