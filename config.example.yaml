@@ -88,6 +88,34 @@ llm:
   voiceDirection: true       # staged：分镜后结合表情/动作/场景生成逐句语音演出方向
   translateForTts: true      # 台词语言与 TTS 语言不同时，先用 LLM 批量翻译
   systemPrompt: ""           # 追加给 AI 的额外导演要求
+  # 自适应语义检索（RAG）：默认复用 llm.baseUrl / llm.apiKeyEnv，调用 bge-m3 检索官方剧情与角色卡设定；
+  # 若向量接口不可用或关闭，会自动降级为本地词法检索（fallbackLexical: true）。
+  rag:
+    enabled: true            # env: OURNOTES_RAG_ENABLED
+    baseUrl: ""              # 留空自动继承 llm.baseUrl（env: OURNOTES_RAG_BASE_URL）
+    apiKeyEnv: ""            # 留空自动继承 llm.apiKeyEnv（env: OURNOTES_RAG_API_KEY_ENV）
+    model: bge-m3            # 任意 OpenAI /v1/embeddings 兼容模型（env: OURNOTES_RAG_MODEL）
+    dimensions: 0            # 0 = 服务端默认维度；>0 时显式传 dimensions
+    queryInstruct: ""        # bge-m3 留空；Qwen3-Embedding 等指令型模型可按需填写
+    timeoutMs: 30000
+    batchSize: 32
+    cacheDir: ""             # 留空默认 paths.cache/rag（env: OURNOTES_RAG_CACHE_DIR）
+    fallbackLexical: true    # 向量接口不可用时自动降级到 BM25 + CJK bigram 词法检索
+    useSiteStories: true     # 自动索引官方样本与站点剧情
+    localDirs: []            # 可选：额外本地语料目录（支持 episode.json / *.jsonl.br / *.md）
+    includePersonas: true    # 索引 story.personaDirs 中的完整角色卡与世界观设定
+    language: zh-Hans
+    adaptive:
+      minScore: 0.42         # 绝对下限；低于此分返回 0 条（绝不注入无关噪声）
+      highScore: 0.62        # 高相关阈值，触发更大的自适应字符预算
+      relativeDropRatio: 0.78
+      elbowDropDelta: 0.065
+      minChunks: 0
+      maxChunks: 12
+      softCharBudget: 1800
+      maxCharBudget: 4800
+      maxPerStory: 2
+      mergeAdjacentGap: 4
 
 # ---------------------------------------------------------------------------
 # TTS（后端内置：GPT-SoVITS api_v2 或 Irodori-TTS）

@@ -26,7 +26,35 @@ const DEFAULTS = {
          model: "gpt-4.1-mini", temperature: 0.85, maxTokens: 8192, timeoutMs: 120000, retries: 2,
          concurrency: 2,
          repairRounds: 2, pipeline: "staged", directorPlan: false, voiceDirection: true, translateForTts: true,
-         systemPrompt: "", reasoningEffort: "" },
+         systemPrompt: "", reasoningEffort: "",
+         rag: {
+           enabled: true,
+           baseUrl: "",
+           apiKeyEnv: "",
+           model: "bge-m3",
+           dimensions: 0,
+           queryInstruct: "",
+           timeoutMs: 30000,
+           batchSize: 32,
+           cacheDir: "",
+           fallbackLexical: true,
+           useSiteStories: true,
+           localDirs: [],
+           includePersonas: true,
+           language: "zh-Hans",
+           adaptive: {
+             minScore: 0.42,
+             highScore: 0.62,
+             relativeDropRatio: 0.78,
+             elbowDropDelta: 0.065,
+             minChunks: 0,
+             maxChunks: 12,
+             softCharBudget: 1800,
+             maxCharBudget: 4800,
+             maxPerStory: 2,
+             mergeAdjacentGap: 4,
+           },
+         } },
   tts: {
     enabled: true,
     // gpt-sovits: POST /tts (api_v2) with server-side weight switching; irodori: OpenAI-compatible
@@ -193,6 +221,18 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
     }
   }
   const ttsDisk = isObj(disk.tts) ? disk.tts : {};
+  const llmDisk = isObj(disk.llm) ? disk.llm : {};
+  checkObject(llmDisk, "rag", "llm.rag", { errors });
+  if (isObj(llmDisk.rag)) {
+    for (const key of ["baseUrl", "apiKeyEnv", "model", "queryInstruct", "cacheDir", "language"]) {
+      if (llmDisk.rag[key] !== undefined && typeof llmDisk.rag[key] !== "string") {
+        errors.push({ path: `llm.rag.${key}`, message: "expected a string" });
+        delete llmDisk.rag[key];
+      }
+    }
+    checkArray(llmDisk.rag, "localDirs", "llm.rag.localDirs", { errors });
+    checkObject(llmDisk.rag, "adaptive", "llm.rag.adaptive", { errors });
+  }
   checkArray(ttsDisk, "voices", "tts.voices", { errors });
   checkArray(disk.story || {}, "personaDirs", "story.personaDirs", { errors });
   checkArray(disk.story || {}, "personas", "story.personas", { errors });
@@ -252,6 +292,13 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   set(cfg.llm, "reasoningEffort", env("OURNOTES_LLM_REASONING_EFFORT"));
   if (env("OURNOTES_LLM_CONCURRENCY") !== undefined)
     cfg.llm.concurrency = num(env("OURNOTES_LLM_CONCURRENCY"), cfg.llm.concurrency);
+  if (env("OURNOTES_RAG_ENABLED") !== undefined) {
+    cfg.llm.rag.enabled = !/^(0|false|no|off)$/i.test(String(env("OURNOTES_RAG_ENABLED")).trim());
+  }
+  set(cfg.llm.rag, "baseUrl", env("OURNOTES_RAG_BASE_URL"));
+  set(cfg.llm.rag, "apiKeyEnv", env("OURNOTES_RAG_API_KEY_ENV"));
+  set(cfg.llm.rag, "model", env("OURNOTES_RAG_MODEL"));
+  set(cfg.llm.rag, "cacheDir", env("OURNOTES_RAG_CACHE_DIR"));
   set(cfg.tts, "provider", env("OURNOTES_TTS_PROVIDER"));
   set(cfg.tts, "baseUrl", env("OURNOTES_TTS_BASE_URL"));
   set(cfg.tts.irodori, "model", env("OURNOTES_IRODORI_MODEL"));
@@ -348,6 +395,36 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   cfg.llm.pipeline = String(cfg.llm.pipeline || "staged").toLowerCase() === "single" ? "single" : "staged";
   cfg.llm.directorPlan = cfg.llm.directorPlan === true;
   cfg.llm.voiceDirection = cfg.llm.voiceDirection !== false;
+  cfg.llm.rag = isObj(cfg.llm.rag) ? cfg.llm.rag : { ...DEFAULTS.llm.rag };
+  const rag = cfg.llm.rag;
+  rag.enabled = rag.enabled !== false;
+  rag.baseUrl = String(rag.baseUrl ?? "").trim();
+  rag.apiKeyEnv = String(rag.apiKeyEnv ?? "").trim();
+  rag.model = String(rag.model ?? "").trim() || "bge-m3";
+  rag.dimensions = Math.max(0, Math.min(8192, Math.round(num(rag.dimensions, 0))));
+  rag.queryInstruct = String(rag.queryInstruct ?? "").trim();
+  rag.timeoutMs = Math.max(1000, Math.min(300000, Math.round(num(rag.timeoutMs, 30000))));
+  rag.batchSize = Math.max(1, Math.min(256, Math.round(num(rag.batchSize, 32))));
+  rag.cacheDir = rag.cacheDir ? abs(rag.cacheDir) : path.join(cfg.paths.cache, "rag");
+  rag.fallbackLexical = rag.fallbackLexical !== false;
+  rag.useSiteStories = rag.useSiteStories !== false;
+  rag.includePersonas = rag.includePersonas !== false;
+  rag.language = String(rag.language ?? "").trim() || "zh-Hans";
+  rag.localDirs = Array.isArray(rag.localDirs)
+    ? rag.localDirs.map((p) => String(p || "").trim()).filter(Boolean).map((p) => path.resolve(ROOT, p))
+    : [];
+  rag.adaptive = isObj(rag.adaptive) ? rag.adaptive : { ...DEFAULTS.llm.rag.adaptive };
+  const ad = rag.adaptive;
+  ad.minScore = Math.max(0, Math.min(1, num(ad.minScore, 0.42)));
+  ad.highScore = Math.max(ad.minScore + 0.05, Math.min(1, num(ad.highScore, 0.62)));
+  ad.relativeDropRatio = Math.max(0.1, Math.min(1, num(ad.relativeDropRatio, 0.78)));
+  ad.elbowDropDelta = Math.max(0.01, Math.min(0.5, num(ad.elbowDropDelta, 0.065)));
+  ad.minChunks = Math.max(0, Math.min(32, Math.round(num(ad.minChunks, 0))));
+  ad.maxChunks = Math.max(Math.max(1, ad.minChunks), Math.min(64, Math.round(num(ad.maxChunks, 12))));
+  ad.softCharBudget = Math.max(200, Math.min(20000, Math.round(num(ad.softCharBudget, 1800))));
+  ad.maxCharBudget = Math.max(ad.softCharBudget, Math.min(40000, Math.round(num(ad.maxCharBudget, 4800))));
+  ad.maxPerStory = Math.max(1, Math.min(16, Math.round(num(ad.maxPerStory, 2))));
+  ad.mergeAdjacentGap = Math.max(0, Math.min(20, Math.round(num(ad.mergeAdjacentGap, 4))));
   const effort = String(cfg.llm.reasoningEffort || "").trim().toLowerCase();
   if (effort && !["minimal", "low", "medium", "high"].includes(effort)) {
     warnings.push({ path: "llm.reasoningEffort",
@@ -463,11 +540,16 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
     serviceUrlIssue(cfg.llm.baseUrl, "llm.baseUrl", allowPrivate, { errors });
     if (!cfg.llm.model) errors.push({ path: "llm.model", message: "llm is enabled but no model is set" });
   }
+  if (cfg.llm.rag?.enabled && cfg.llm.rag.baseUrl) {
+    serviceUrlIssue(cfg.llm.rag.baseUrl, "llm.rag.baseUrl", allowPrivate, { errors });
+  }
   if (cfg.tts.enabled) serviceUrlIssue(cfg.tts.baseUrl, "tts.baseUrl", allowPrivate, { errors });
 
   // secrets: environment only
+  const llmApiKey = cfg.llm.apiKeyEnv ? env(cfg.llm.apiKeyEnv) || "" : "";
   cfg.secrets = {
-    llmApiKey: cfg.llm.apiKeyEnv ? env(cfg.llm.apiKeyEnv) || "" : "",
+    llmApiKey,
+    ragApiKey: cfg.llm.rag?.apiKeyEnv ? env(cfg.llm.rag.apiKeyEnv) || "" : llmApiKey,
     ttsApiKey: cfg.tts.apiKeyEnv ? env(cfg.tts.apiKeyEnv) || "" : "",
     apiKey: cfg.security.apiKeyEnv ? env(cfg.security.apiKeyEnv) || "" : "",
   };
