@@ -800,7 +800,7 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
     onProgress("dialogue", 0.44, "AI 润色台词");
     try {
       const polishAnswer = await ask(
-        buildDialoguePolishMessages({ plan, dialogue, lintReport: lintBefore, config }),
+        buildDialoguePolishMessages({ plan, dialogue, lintReport: lintBefore, config, request, ragContext: dialogueRag }),
         "dialogue-polish",
         { temperature: 0.35 },
       );

@@ -896,7 +896,7 @@ export const buildDialogueRepairMessages = ({ plan, catalog, request, config, pr
   ];
 };
 
-export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config = {} }) => {
+export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config = {}, request = null, ragContext = null }) => {
   const flaggedSet = new Set(lintReport?.flaggedLineIds || []);
   const lines = Array.isArray(dialogue?.lines) ? dialogue.lines : [];
   const nameOf = new Map((plan?.cast || []).map((c) => [c.id, c.name]));
@@ -920,6 +920,26 @@ export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config
     .map((iss) => `- ${iss.lineId} [${iss.code}] ${iss.message}`)
     .join("\n");
 
+  // Persona voice baseline for the speakers actually being rewritten, so a surgical polish cannot
+  // flatten everyone into the same gentle register.
+  const voiceRows = [];
+  const flaggedSpeakers = new Set(
+    lines.filter((l) => flaggedSet.has(l.id) && l.say).map((l) => l.say),
+  );
+  for (const castId of flaggedSpeakers) {
+    const member = (plan?.cast || []).find((c) => c.id === castId);
+    if (!member) continue;
+    const entry = personaEntryFor(config.story?.personas, { id: member.model, name: member.name });
+    const persona = dialoguePersonaPrompt(entry).replace(/\s+/g, " ").trim();
+    if (persona) voiceRows.push(`- ${member.name}：${persona.slice(0, 420)}`);
+  }
+  const voiceBlock = voiceRows.length
+    ? `## 说话者口吻基线（改写必须保持这个人说话的样子）\n${voiceRows.join("\n")}\n\n`
+    : "";
+
+  const userPrompt = packExcerptsCleanly([request?.prompt || ""], 900);
+  const canonVoice = packExcerptsCleanly(ragContext?.sections?.dialogueVoice || [], 900);
+
   return [
     {
       role: "system",
@@ -935,12 +955,23 @@ export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config
       content: `## 场景与关系
 小事件：${plan?.event || ""}
 整体情绪：${plan?.tone || "温暖日常"}
-${formatUnderstandingBlock(plan)}
-## 检测到的问题
+${formatDirectingAnchors(plan)}${formatUnderstandingBlock(plan)}${
+        userPrompt ? `## 用户原始需求\n${userPrompt}\n\n` : ""
+      }${voiceBlock}${
+        canonVoice
+          ? `## 官方口吻参照（只学称呼、断句、停顿与潜台词，严禁照抄原句）\n${canonVoice}\n\n`
+          : ""
+      }## 检测到的问题
 ${issueList}
 
 ## 相关台词片段
 ${snippet}
+
+## 改写要求
+- 保持该说话者的语感（口头禅、句尾习惯、称呼方式）；不要把所有人改成同一种温和口吻。
+- 若问题写着「用户明示要求」或「官方钩子」，就把缺失的人/物/事自然带进这一句（用具体名词，不要另起一段解释）。
+- 若问题是结尾说教，就用开场意象或日常小约定轻巧回扣，不作总结陈词。
+- 每行不超过 22 个全角字符，单条最多 2 行。
 
 请只改写标有「★需修改」的台词 id，保持原剧情、人设与句数不变。只输出 JSON 对象本身，不要 markdown 或解释。`,
     },
