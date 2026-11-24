@@ -124,6 +124,7 @@ export class Pipeline {
     if (ttsConfig.enabled && this.tts) {
       voices = await synthesizeStory({
         script, catalog, config: ttsConfig, client: this.tts.client, voiceBook: this.tts.voiceBook, llm: this.llm,
+        personas: this.config.story?.personas,
         signal, logger: this.logger, onProgress: (p, message) => progress("synthesizing", 0.25 + p * 0.3, message),
       });
     } else if (ttsConfig.enabled) {

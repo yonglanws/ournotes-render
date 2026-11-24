@@ -4,7 +4,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { buildTtsProduct, injectVoices } from "../render/compile.js";
 import {
-  GptSovitsClient, IrodoriClient, VoiceBook, createTtsClient, isJapaneseSpeechText, smoothEmotions, synthesizeStory,
+  GptSovitsClient, IrodoriClient, VoiceBook, createTtsClient, isJapaneseSpeechText,
+  normalizeIrodoriSpeechText, sanitizeIrodoriCaption, smoothEmotions, synthesizeStory, translateLines,
 } from "../tts/tts.js";
 import { quietLogger, sineWav, tmpDir } from "./helpers.mjs";
 
@@ -406,4 +407,198 @@ test("smoothEmotions damps A-B-A single-beat timbre jitter while keeping genuine
   // Line 4 ("えっ、本当に！？") has sharp !/? and line 5 transitions to another emotion -> preserved.
   assert.equal(smoothed[4], "焦急紧张");
   assert.equal(smoothed[5], "低落犹豫");
+});
+
+test("sanitizeIrodoriCaption strips speaker-identity/age/gender/timbre words and caps length", () => {
+  assert.equal(
+    sanitizeIrodoriCaption("若い女性の低い声で、少し照れながら早口で話している。"),
+    "少し照れながら早口で話している。",
+  );
+  assert.equal(
+    sanitizeIrodoriCaption("アニメ声の少女が、怯えたように震える口調で話す。"),
+    "怯えたように震える口調で話す。",
+  );
+  assert.equal(
+    sanitizeIrodoriCaption("幼い声で、元気いっぱいに笑っている。"),
+    "元気いっぱいに笑っている。",
+  );
+  assert.equal(sanitizeIrodoriCaption("若い女性"), "");
+  const longCap = "一、二、三、四、五、六。";
+  assert.equal(sanitizeIrodoriCaption(longCap, { maxClauses: 4 }), "一、二、三、四、");
+});
+
+test("normalizeIrodoriSpeechText guards against non-verbal hallucinations/0ms drops and unsafe ASMR emojis", () => {
+  // Non-verbal / bare punctuation / lone sokuon lines map to safe Japanese paralinguistic cues.
+  assert.equal(normalizeIrodoriSpeechText("……っ", "驚いて息をのむ", "惊讶"), "😮 あっ……");
+  assert.equal(normalizeIrodoriSpeechText("…………っ！！", "泣き出しそう", "伤心"), "😭 うっ……");
+  assert.equal(normalizeIrodoriSpeechText("……！", "", ""), "😮 あっ……");
+  assert.equal(normalizeIrodoriSpeechText("……", "ほっと溜息をつく", "安堵"), "😮‍💨 ふぅ……");
+  assert.equal(normalizeIrodoriSpeechText("……", "息切れして走る", ""), "🌬️ はっ……");
+
+  // Strips unsafe ASMR emojis and caps curated PJSK/Bandori-safe emojis to max 2 per line.
+  assert.equal(
+    normalizeIrodoriSpeechText("あははっ🥵🤭👅、それ本当？😮‍💨💋😆🥺"),
+    "あははっ🤭、それ本当？😮‍💨",
+  );
+  // Untranslated Chinese text is NOT turned into Japanese.
+  assert.equal(normalizeIrodoriSpeechText("你好，今天过得怎么样？"), "你好，今天过得怎么样？");
+});
+
+test("Irodori timbre-lock keeps base ref locked on normal lines and unlocks on specialScene with speaker KV scaling", () => {
+  const config = {
+    enabled: true, provider: "irodori", baseUrl: "http://127.0.0.1:8088", speedFactor: 1, timeoutMs: 5000,
+    voices: [{
+      name: "晓山瑞希",
+      refAudioPath: "/refs/base.wav",
+      refAudioPaths: ["/refs/base1.wav", "/refs/base2.wav"],
+      loraAdapter: "/lora/mizuki",
+      caption: "穏やかに話す。",
+      emotions: [{ label: "伤心", refAudioPath: "/refs/sad.wav", refAudioPaths: ["/refs/sad1.wav"], caption: "悲しそうに話す。", speed: 0.88 }],
+    }],
+    irodori: {
+      ...irodoriDefaults,
+      speakerKvScale: 1.15,
+      speakerKvMinT: 0.9,
+      speakerKvMaxLayers: 12,
+      timbreLockMode: "normal",
+      specialSceneCfgScaleCaption: 3.6,
+    },
+  };
+  const book = new VoiceBook(config);
+  const client = new IrodoriClient(config, { logger: quietLogger() });
+
+  // Normal line: base ref_wavs stays LOCKED, per-line caption sanitized, speed clamped to [0.92, 1.08].
+  const normalVoice = book.resolveFor("伤心", ["瑞希"], {
+    ttsCaption: "若い女性の声で、少し寂しそうに呟く。",
+    ttsSpeed: 0.85,
+    specialScene: false,
+  });
+  const normalBody = client.requestBody("ごめんね。", normalVoice);
+  assert.deepEqual(normalBody.irodori.ref_wavs, ["/refs/base1.wav", "/refs/base2.wav"], "normal line locks base ref_wavs");
+  assert.equal(normalBody.irodori.caption, "少し寂しそうに呟く。", "identity words stripped");
+  assert.equal(normalBody.speed, 0.92, "normal line speed clamped to 0.92");
+  assert.equal(normalBody.irodori.cfg_scale_caption, 3);
+  assert.equal(normalBody.irodori.cfg_scale_speaker, 5);
+  assert.equal(normalBody.irodori.speaker_kv_scale, 1.15);
+  assert.equal(normalBody.irodori.speaker_kv_min_t, 0.9);
+  assert.equal(normalBody.irodori.speaker_kv_max_layers, 12);
+
+  // specialScene line: unlocks emotion ref_wavs, allows wider speed [0.85, 1.18], boosts cfg_scale_caption to 3.6 while keeping cfg_scale_speaker >= 4.5.
+  const specialVoice = book.resolveFor("伤心", ["瑞希"], {
+    ttsCaption: "涙声で必死に叫ぶ。",
+    ttsSpeed: 0.86,
+    specialScene: true,
+  });
+  const specialBody = client.requestBody("😭 どうしてもダメなんだ……！！", specialVoice);
+  assert.deepEqual(specialBody.irodori.ref_wavs, ["/refs/sad1.wav"], "specialScene unlocks emotion ref_wavs");
+  assert.equal(specialBody.speed, 0.86, "specialScene allows speed down to 0.85");
+  assert.equal(specialBody.irodori.cfg_scale_caption, 3.6, "specialScene boosts cfg_scale_caption");
+  assert.ok(specialBody.irodori.cfg_scale_speaker >= 4.5, "cfg_scale_speaker stays >= 4.5");
+});
+
+test("Irodori emotion judge accepts single-clip entry.refAudioPath without caption (line 581 bugfix)", async () => {
+  const script = {
+    language: "ja",
+    cast: [{ id: "a", model: "m_mizuki", name: "瑞希" }],
+    beats: [{ kind: "say", index: 0, speaker: "a", text: "こんにちは" }],
+  };
+  const catalog = { language: "ja", models: [{ id: "m_mizuki", name: "晓山瑞希" }] };
+  const prompts = [];
+  const llm = {
+    available: true,
+    async json(messages) {
+      prompts.push(messages[0].content);
+      return { content: JSON.stringify({ emotions: ["伤心"] }) };
+    },
+  };
+  const config = {
+    enabled: true, provider: "irodori", textLang: "ja", promptLang: "ja", concurrency: 1, retries: 0,
+    translateForTts: false, defaultVoice: {}, irodori: { ...irodoriDefaults, emotionLabels: ["伤心"] },
+    emotion: { enabled: true, labels: ["日常平静"], presets: [] },
+    voices: [{
+      name: "晓山瑞希", refAudioPath: "/ref.wav",
+      // Singular refAudioPath with NO caption and NO refAudioPaths array
+      emotions: [{ label: "伤心", refAudioPath: "/sad.wav" }],
+    }],
+  };
+  const client = { async synthesize() {
+    return { file: "x.wav", sampleRate: 48000, samples: 48000, channels: 1 };
+  } };
+  const voices = await synthesizeStory({
+    script, catalog, config, client, llm, logger: quietLogger(), voiceBook: new VoiceBook(config),
+  });
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /- 伤心/, "single-clip entry.refAudioPath must be offered to emotion judge");
+  assert.equal(voices.size, 1);
+});
+
+test("synthesizeStory uses beat-level Harness voice direction and context-aware translateLines", async () => {
+  const script = {
+    language: "zh-Hans",
+    cast: [{ id: "a", model: "m_mizuki", name: "瑞希" }],
+    beats: [
+      {
+        kind: "say", index: 0, speaker: "a", text: "……对不起。",
+        emotion: "伤心", ttsCaption: "声が震えて弱々しく話す。", ttsSpeed: 0.93, specialScene: false,
+      },
+      {
+        kind: "say", index: 1, speaker: "a", text: "……っ",
+        emotion: "伤心", ttsText: "……っ", ttsCaption: "泣きそう。", specialScene: true,
+      },
+    ],
+  };
+  const catalog = { language: "zh-Hans", models: [{ id: "m_mizuki", name: "晓山瑞希" }] };
+  const llmCalls = [];
+  const llm = {
+    available: true,
+    async json(messages, opts) {
+      llmCalls.push({ label: opts?.label, system: messages[0].content, user: messages[1].content });
+      return { content: JSON.stringify(["🥺 ……ごめんね。"]) };
+    },
+  };
+  const synthCalls = [];
+  const client = {
+    async synthesize(text, voice) {
+      synthCalls.push({ text, voice });
+      return { file: `${synthCalls.length}.wav`, sampleRate: 48000, samples: 48000, channels: 1 };
+    },
+  };
+  const config = {
+    enabled: true, provider: "irodori", textLang: "ja", promptLang: "ja", concurrency: 1, retries: 0,
+    translateForTts: true, defaultVoice: {},
+    emotion: { enabled: true, labels: ["平静", "伤心"], presets: [] },
+    irodori: { ...irodoriDefaults, timbreLockMode: "normal" },
+    voices: [{
+      name: "晓山瑞希", refAudioPath: "/base.wav",
+      emotions: [{ label: "伤心", refAudioPath: "/sad.wav" }],
+    }],
+  };
+  const voices = await synthesizeStory({
+    script, catalog, config, client, llm, logger: quietLogger(), voiceBook: new VoiceBook(config),
+    personas: [{ name: "晓山瑞希", summary: "温柔俏皮，内心敏感" }],
+  });
+  // Only translateLines was called (NOT judgeEmotions, because beat-level emotion/ttsCaption exist),
+  // and only beat 0 was translated (beat 1 already had ttsText).
+  assert.equal(llmCalls.length, 1);
+  assert.equal(llmCalls[0].label, "tts-translate");
+  assert.match(llmCalls[0].user, /瑞希/);
+  assert.match(llmCalls[0].user, /emotion=伤心/);
+  assert.match(llmCalls[0].user, /direction=声が震えて弱々しく話す。/);
+  assert.match(llmCalls[0].user, /persona=温柔俏皮/);
+  assert.match(llmCalls[0].system, /Irodori-TTS/);
+
+  assert.equal(voices.size, 2);
+  assert.equal(synthCalls[0].text, "🥺 ……ごめんね。");
+  assert.equal(synthCalls[0].voice.refAudioPath, "/base.wav", "normal line locks base ref");
+  assert.equal(synthCalls[0].voice.caption, "声が震えて弱々しく話す。");
+  assert.equal(synthCalls[0].voice.speed, 0.93);
+  assert.equal(synthCalls[1].text, "😭 うっ……", "non-verbal ……っ normalized to 😭 うっ……");
+  assert.equal(synthCalls[1].voice.refAudioPath, "/sad.wav", "specialScene unlocks emotion ref");
+
+  // Direct test of translateLines fallback on invalid LLM output
+  const fallback = await translateLines({
+    llm: { available: true, async json() { return { content: "not json" }; } },
+    texts: ["你好"], from: "zh", to: "ja", logger: quietLogger(),
+  });
+  assert.deepEqual(fallback, ["你好"]);
 });

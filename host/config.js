@@ -25,8 +25,8 @@ const DEFAULTS = {
   llm: { enabled: true, baseUrl: "https://api.openai.com/v1", apiKeyEnv: "OURNOTES_LLM_API_KEY",
          model: "gpt-4.1-mini", temperature: 0.85, maxTokens: 8192, timeoutMs: 120000, retries: 2,
          concurrency: 2,
-         repairRounds: 2, pipeline: "staged", directorPlan: false, translateForTts: true, systemPrompt: "",
-         reasoningEffort: "" },
+         repairRounds: 2, pipeline: "staged", directorPlan: false, voiceDirection: true, translateForTts: true,
+         systemPrompt: "", reasoningEffort: "" },
   tts: {
     enabled: true,
     // gpt-sovits: POST /tts (api_v2) with server-side weight switching; irodori: OpenAI-compatible
@@ -42,6 +42,8 @@ const DEFAULTS = {
     irodori: {
       model: "irodori-tts", responseFormat: "wav", numSteps: 40,
       cfgScaleText: 3, cfgScaleCaption: 3, cfgScaleSpeaker: 5, durationScale: 1,
+      speakerKvScale: 1.15, speakerKvMinT: 0.9, speakerKvMaxLayers: 0,
+      timbreLockMode: "normal", specialSceneCfgScaleCaption: 3.6,
       chunkingEnabled: true, chunkMinChars: 80, seed: -1,
       defaultLoraAdapter: "", defaultCaption: "", emotionLabels: [],
     },
@@ -200,7 +202,7 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   checkObject(ttsDisk, "emotion", "tts.emotion", { errors });
   checkObject(ttsDisk, "irodori", "tts.irodori", { errors });
   if (isObj(ttsDisk.irodori)) {
-    for (const key of ["model", "responseFormat", "defaultLoraAdapter", "defaultCaption"]) {
+    for (const key of ["model", "responseFormat", "defaultLoraAdapter", "defaultCaption", "timbreLockMode"]) {
       if (ttsDisk.irodori[key] !== undefined && typeof ttsDisk.irodori[key] !== "string") {
         errors.push({ path: `tts.irodori.${key}`, message: "expected a string" });
         delete ttsDisk.irodori[key];
@@ -345,6 +347,7 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   cfg.llm.repairRounds = Math.max(0, Math.min(4, Math.round(num(cfg.llm.repairRounds, 2))));
   cfg.llm.pipeline = String(cfg.llm.pipeline || "staged").toLowerCase() === "single" ? "single" : "staged";
   cfg.llm.directorPlan = cfg.llm.directorPlan === true;
+  cfg.llm.voiceDirection = cfg.llm.voiceDirection !== false;
   const effort = String(cfg.llm.reasoningEffort || "").trim().toLowerCase();
   if (effort && !["minimal", "low", "medium", "high"].includes(effort)) {
     warnings.push({ path: "llm.reasoningEffort",
@@ -386,6 +389,18 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   irodori.cfgScaleCaption = Math.max(0, num(irodori.cfgScaleCaption, 3));
   irodori.cfgScaleSpeaker = Math.max(0, num(irodori.cfgScaleSpeaker, 5));
   irodori.durationScale = Math.max(0.1, Math.min(10, num(irodori.durationScale, 1)));
+  irodori.speakerKvScale = Math.max(0, Math.min(3, num(irodori.speakerKvScale, 1.15)));
+  irodori.speakerKvMinT = Math.max(0, Math.min(1, num(irodori.speakerKvMinT, 0.9)));
+  irodori.speakerKvMaxLayers = Math.max(0, Math.min(64, Math.round(num(irodori.speakerKvMaxLayers, 0))));
+  const timbreLockMode = String(irodori.timbreLockMode || "normal").trim().toLowerCase();
+  if (!["normal", "off"].includes(timbreLockMode)) {
+    warnings.push({ path: "tts.irodori.timbreLockMode",
+                    message: `unknown timbreLockMode ${JSON.stringify(irodori.timbreLockMode)}; use normal or off` });
+    irodori.timbreLockMode = "normal";
+  } else {
+    irodori.timbreLockMode = timbreLockMode;
+  }
+  irodori.specialSceneCfgScaleCaption = Math.max(0, Math.min(10, num(irodori.specialSceneCfgScaleCaption, 3.6)));
   irodori.chunkingEnabled = irodori.chunkingEnabled !== false;
   irodori.chunkMinChars = Math.max(1, Math.min(1000, Math.round(num(irodori.chunkMinChars, 80))));
   const seed = Math.round(num(irodori.seed, -1));

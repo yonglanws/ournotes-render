@@ -11,11 +11,12 @@ import { extractJson } from "./json.js";
 import { dialogueBudgetFor, FIXED_MIN_CHARS, FIXED_MIN_LINES } from "./official-targets.js";
 import { buildPlanMessages, buildQuickCastMessages, buildStoryMessages, MAX_PROMPT_MODELS } from "./prompt.js";
 import {
-  balanceLineBreaks, buildCastMessages, buildDialogueLengthPrompt, buildDialogueMessages,
-  buildDialogueRepairMessages, buildStoryboardMessages, buildStoryboardRepairMessages, fallbackCastPlan,
-  mergeStagedScript, modelIndex, normalizeCastPlan, normalizeDialogue, onStageProblems, resolveModel,
-  sanitizeOminousExpressions, spreadPositions, enforceGroupShots, countDialogueChars,
+  applyVoiceDirection, balanceLineBreaks, buildCastMessages, buildDialogueLengthPrompt, buildDialogueMessages,
+  buildDialogueRepairMessages, buildStoryboardMessages, buildStoryboardRepairMessages, buildVoiceDirectionMessages,
+  fallbackCastPlan, mergeStagedScript, modelIndex, normalizeCastPlan, normalizeDialogue, onStageProblems,
+  resolveModel, sanitizeOminousExpressions, spreadPositions, enforceGroupShots, countDialogueChars,
 } from "./staged.js";
+import { capSpecialScenes, clampIrodoriSpeed, sanitizeIrodoriCaption } from "../tts/irodoriControl.js";
 
 export class StoryWriterError extends Error {
   constructor(message, { details = null, cause = null, partial = null } = {}) {
@@ -49,6 +50,7 @@ const EXTRA_BEAT_FIELDS = [
   "postEffect", "postEffectDuration", "postEffectStop",
   "cameraShake", "cameraShakeFade", "cameraShakeStrength",
   "thought", "ignoreLipSync", "hideTalk", "motionFadeIn", "motionWait",
+  "emotion", "ttsText", "ttsCaption", "ttsSpeed", "specialScene",
 ];
 const EXTRA_NUMERIC_FIELDS = new Set([
   "zoom", "zoomDuration",
@@ -59,10 +61,11 @@ const EXTRA_NUMERIC_FIELDS = new Set([
   "look", "lookY", "lookDuration", "seDuration", "seDelay",
   "bgmFade", "bgmVolume", "bgmStart",
   "frameDuration", "postEffectDuration", "cameraShakeFade", "cameraShakeStrength", "motionFadeIn",
+  "ttsSpeed",
 ]);
 const EXTRA_BOOLEAN_FIELDS = new Set([
   "seStop", "thought", "ignoreLipSync", "hideTalk", "focusSharp", "focusTargetHead",
-  "frameStop", "postEffectStop", "motionWait",
+  "frameStop", "postEffectStop", "motionWait", "specialScene",
 ]);
 const asBoolean = (v) => (typeof v === "boolean" ? v
   : typeof v === "string" ? v.trim().toLowerCase() === "true"
@@ -223,7 +226,26 @@ const normalize = (raw, { catalog, request, config }) => {
         if (EXTRA_NUMERIC_FIELDS.has(key)) b[key] = asNumber(b[key]);
         else if (EXTRA_BOOLEAN_FIELDS.has(key)) b[key] = asBoolean(b[key]);
       }
+      if ("say" in b) {
+        if (typeof b.emotion === "string") {
+          const trimmed = b.emotion.trim();
+          if (trimmed) b.emotion = trimmed; else delete b.emotion;
+        }
+        if (typeof b.ttsText === "string") {
+          const trimmed = b.ttsText.trim();
+          if (trimmed) b.ttsText = trimmed; else delete b.ttsText;
+        }
+        if (typeof b.ttsCaption === "string") {
+          const clean = sanitizeIrodoriCaption(b.ttsCaption);
+          if (clean) b.ttsCaption = clean; else delete b.ttsCaption;
+        }
+        if (typeof b.ttsSpeed === "number" && Number.isFinite(b.ttsSpeed)) {
+          b.ttsSpeed = clampIrodoriSpeed(b.ttsSpeed, { specialScene: b.specialScene === true });
+        }
+      }
     }
+    const sayBeats = doc.beats.filter((b) => isObj(b) && "say" in b);
+    if (sayBeats.length) capSpecialScenes(sayBeats);
   }
   return doc;
 };
@@ -709,6 +731,43 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
   let doc = normalize(merged.doc, { catalog, request, config });
   let mergeWarnings = merged.warnings;
 
+  const runVoiceDirection = async (finalDoc, parsedInitial) => {
+    const hasSay = Array.isArray(finalDoc?.beats) && finalDoc.beats.some((b) => isObj(b) && "say" in b);
+    if (config.llm?.voiceDirection === false || !hasSay) {
+      return { script: parsedInitial, doc: finalDoc, voiceDirection: null };
+    }
+    onProgress("voice-direction", 0.88, "AI 设计配音演出");
+    try {
+      const vdAnswer = await ask(
+        buildVoiceDirectionMessages({ plan, doc: finalDoc, request, config }),
+        "voice-direction",
+      );
+      const vdRaw = extractJson(vdAnswer.content);
+      const vdStats = applyVoiceDirection({ doc: finalDoc, direction: vdRaw, warnings: stageWarnings });
+      if (!vdStats.applied) {
+        logger.warn?.("voice-direction returned no usable entries; keeping storyboard without voice direction");
+      } else {
+        logger.info?.(`voice-direction: ${vdStats.applied} line(s) directed, ${vdStats.specialScenes} special scene(s)`);
+      }
+      const reparsed = parseScript(finalDoc);
+      const finalScript = reparsed.errors.length ? parsedInitial : reparsed.script;
+      return {
+        script: finalScript,
+        doc: finalDoc,
+        voiceDirection: {
+          applied: vdStats.applied,
+          specialScenes: vdStats.specialScenes,
+          demotedSpecialScenes: vdStats.demotedSpecialScenes,
+        },
+      };
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      stageWarnings.push(`配音演出方向生成失败，已跳过：${e.message}`);
+      logger.warn?.(`voice-direction failed (${e.message}); continuing without voice direction`);
+      return { script: parsedInitial, doc: finalDoc, voiceDirection: null };
+    }
+  };
+
   const site = siteFor(catalog);
   const maxOnStage = maxOnStageOf(config);
   let lastProblems = [];
@@ -735,14 +794,16 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
         if (lines < 2) {
           problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
         } else {
+          const vd = await runVoiceDirection(doc, parsed.script);
           logger.info?.(`script ok: ${lines} lines, ${plan.cast.length} cast, ${warnings.length} warning(s)`);
           return {
-            script: parsed.script, doc, warnings: [...stageWarnings, ...mergeWarnings, ...warnings], raw: answer.content,
+            script: vd.script, doc: vd.doc, warnings: [...stageWarnings, ...mergeWarnings, ...warnings], raw: answer.content,
             usage: combineUsage(usages), plan, dialogue, stages,
             normalization: {
               pipeline: "staged", lineBreaks: lineBreakStats,
               direction: merged.normalization?.direction || null,
               names: merged.normalization?.names || { repaired: 0, dropped: 0 },
+              ...(vd.voiceDirection ? { voiceDirection: vd.voiceDirection } : {}),
             },
           };
         }
@@ -786,13 +847,15 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
       markStageFailed("分镜经修复仍有错误，已退回无动作演出");
       stageWarnings.push("分镜不可用，已退回默认走位与无动作演出");
       logger.warn?.("storyboard unusable after repairs; falling back to bare lines");
+      const vd = await runVoiceDirection(bareDoc, parsed.script);
       return {
-        script: parsed.script, doc: bareDoc, warnings: [...stageWarnings, ...bare.warnings], raw: answer.content,
+        script: vd.script, doc: vd.doc, warnings: [...stageWarnings, ...bare.warnings], raw: answer.content,
         usage: combineUsage(usages), plan, dialogue, stages,
         normalization: {
           pipeline: "staged", lineBreaks: lineBreakStats,
           direction: bare.normalization?.direction || null,
           names: bare.normalization?.names || { repaired: 0, dropped: 0 },
+          ...(vd.voiceDirection ? { voiceDirection: vd.voiceDirection } : {}),
         },
       };
     }

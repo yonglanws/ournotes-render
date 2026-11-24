@@ -81,10 +81,11 @@ llm:
   retries: 2
   concurrency: 2                        # 同时发往 LLM 的请求上限；超出的请求 FIFO 等待（env: OURNOTES_LLM_CONCURRENCY）
   repairRounds: 2            # 生成后自动修复的最大轮数
-  # staged（默认）：选角 → 写台词（只带入选角色的完整角色卡）→ 写分镜/动作/BGM。
+  # staged（默认）：选角 → 写台词（只带入选角色的完整角色卡）→ 写分镜/动作/BGM → 逐句配音导演。
   # single：一次调用写完整剧本；角色提示词很短、想省调用次数时用。
   pipeline: staged
   directorPlan: false        # 仅 single：先写分镜计划再写剧本
+  voiceDirection: true       # staged：分镜后结合表情/动作/场景生成逐句语音演出方向
   translateForTts: true      # 台词语言与 TTS 语言不同时，先用 LLM 批量翻译
   systemPrompt: ""           # 追加给 AI 的额外导演要求
 
@@ -157,6 +158,11 @@ tts:
     cfgScaleCaption: 3.0
     cfgScaleSpeaker: 5.0
     durationScale: 1.0
+    speakerKvScale: 1.15           # 早期去噪步音色锁定系数（>1.0 稳定角色音色；0 关闭）
+    speakerKvMinT: 0.9             # 音色 K/V 锁定起止时间步（默认 0.9，仅锁前 10% 粗音色）
+    speakerKvMaxLayers: 0          # 可选：限制 K/V 锁定层数（0 = 服务端默认）
+    timbreLockMode: normal         # normal = 常态锁基础参考音色，仅 specialScene 解锁情绪参考；off = 总是允许切换
+    specialSceneCfgScaleCaption: 3.6  # specialScene 高潮句提升 caption 引导（同时保持 cfgScaleSpeaker >= 4.5）
     chunkingEnabled: true
     chunkMinChars: 80
     seed: -1                       # -1 = 每次随机

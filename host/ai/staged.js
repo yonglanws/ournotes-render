@@ -15,6 +15,9 @@ import {
   selectPromptCharacterGroups, selectPromptSounds,
 } from "./catalogSelection.js";
 import { frameLine, postEffectLine, transitionLine } from "./resourceLines.js";
+import {
+  capSpecialScenes, clampIrodoriSpeed, normalizeIrodoriSpeechText, sanitizeIrodoriCaption,
+} from "../tts/irodoriControl.js";
 
 const MAX_CAST = 3;
 
@@ -1819,4 +1822,202 @@ export const mergeStagedScript = ({ plan, dialogue, storyboard, catalog, request
       beats: merged,
     },
   };
+};
+
+// ---------------------------------------------------------------------------
+// Pass 4: voiceDirection (runs AFTER storyboard so vocal acting aligns with Live2D expressions & scene tone)
+// ---------------------------------------------------------------------------
+
+const extractSayBeatsWithContext = (doc) => {
+  const beats = Array.isArray(doc?.beats) ? doc.beats : [];
+  const cast = isObj(doc?.cast) ? doc.cast : {};
+  let currentScene = "";
+  let currentLocation = "";
+  const out = [];
+  let seq = 0;
+  for (let i = 0; i < beats.length; i++) {
+    const b = beats[i];
+    if (!isObj(b)) continue;
+    if ("scene" in b) {
+      currentScene = s(b.scene);
+      if (s(b.location)) currentLocation = s(b.location);
+      continue;
+    }
+    if (!("say" in b)) continue;
+    seq++;
+    const speakerId = s(b.say);
+    const speakerName = s(cast[speakerId]?.name) || speakerId;
+    const id = s(b.id) || `v${seq}`;
+    out.push({
+      id,
+      seq,
+      beatIndex: i,
+      beat: b,
+      speakerId,
+      speakerName,
+      text: s(b.text),
+      expression: s(b.expression),
+      motion: s(b.motion),
+      scene: currentLocation || currentScene,
+    });
+  }
+  return out;
+};
+
+export const buildVoiceDirectionMessages = ({ plan, doc, request = {}, config = {} }) => {
+  const items = extractSayBeatsWithContext(doc);
+  const emotionLabels = [
+    ...((config.tts?.emotion?.labels) || []),
+    ...((config.tts?.irodori?.emotionLabels) || []),
+  ].map((x) => s(x)).filter(Boolean);
+  const labelHint = emotionLabels.length
+    ? `优先从以下情绪标签中选择 emotion（也可在必要时写更贴切的简短中文情绪词）：${[...new Set(emotionLabels)].join("、")}`
+    : "emotion 填简短中文情绪标签（如：开心、温柔、紧张、害羞、惊讶、担忧、生气、伤心、低落、认真、调侃、安堵；只有在真正平淡过渡句才用「平静」）";
+
+  const lineList = items.map((item) => {
+    const visual = [
+      item.scene ? `scene=${item.scene}` : "",
+      item.expression ? `expression=${item.expression}` : "",
+      item.motion ? `motion=${item.motion}` : "",
+    ].filter(Boolean).join(", ");
+    return `- ${item.id} [${item.speakerName}${visual ? ` | ${visual}` : ""}] ${item.text.replace(/\n/g, " ⏎ ")}`;
+  }).join("\n");
+
+  const maxSpecial = items.length >= 7 ? Math.floor(items.length * 0.15) : Math.min(1, items.length);
+
+  return [
+    {
+      role: "system",
+      content: [
+        "你是《BanG Dream! Our Notes》的配音演出导演（Voice Director），负责为已经完成分镜的台词设计逐句语音表演方向（供 Irodori-TTS 合成）。",
+        "核心原则：两层情绪控制（常态锁定角色基础音色，仅靠细腻的日语表演描述 ttsCaption 与微调语速 ttsSpeed 表达情绪；仅在真正的高潮/崩溃/哭喊/耳语/回忆闪回句开启 specialScene: true）。",
+        "关键规则：",
+        "1. 声画一致：必须结合每句的 Live2D expression、motion、scene 与整场情绪 plan.tone 来定语气（例如 exp_sad/exp_cry 配哽咽颤抖，exp_angry 配紧绷急促，exp_shy 配局促羞怯，exp_surprised 配吸气惊愕，exp_smile 配温暖轻快）。",
+        "2. 禁止把情绪高峰或真情流露的台词默认标成「平静」或「落ち着いた、穏やかな口調」；道歉、颤抖、喊叫、质问、强忍泪水都必须给出贴合情境的细腻表演描述。",
+        "3. ttsCaption 必须是 2~4 个简短日语短语，只描述表演/情绪/呼吸/语速/紧张度/犹豫/温度（例：「少し照れながら、早口で慌てたように話している。」「深く傷つき、今にも泣き出しそうな様子で声が震えている。」）。",
+        "4. ttsCaption 严禁出现任何年龄、性别或基础音色词（严禁写：若い女性、大人の女性、少女、少年、女の子、男の子、女性、男性、幼い声、低い声、高い声、アニメ声等），因为角色音色已由参考音频与 LoRA 锁定。",
+        "5. ttsSpeed 常态范围 0.92~1.08（犹豫/低落/温柔放慢 0.92~0.96，急促/激动/慌张加快 1.03~1.08）；仅在 specialScene: true 时可用 0.85~1.18。",
+        `6. specialScene 默认 false；整场最多 ${maxSpecial} 句（不超过 15%）设为 true，只留给真正的高潮、爆发、哭泣、喊叫、贴耳低语或回忆闪回句。`,
+        "7. 只输出一个 JSON 对象，不要 markdown 或解释。",
+      ].join("\n"),
+    },
+    {
+      role: "user",
+      content: `## 这一场
+小事件：${plan?.event || request.prompt || "一段日常对话。"}
+${plan?.logline ? `一句话：${plan.logline}` : ""}
+整体情绪：${plan?.tone || "温暖日常"}
+出场角色：
+${plan ? castBlock(plan) : "(未提供)"}
+
+## 情绪标签说明
+${labelHint}
+
+## 已分镜台词（按顺序，含 Live2D 表情与动作）
+${lineList}
+
+## 输出 JSON
+{
+  "lines": [
+    {
+      "id": "${items[0]?.id || "v1"}",
+      "emotion": "温柔",
+      "ttsCaption": "少し照れながら、柔らかく温かい口調で話している。",
+      "ttsSpeed": 0.98,
+      "specialScene": false
+    }
+  ]
+}
+
+只输出 JSON 对象本身，不要 markdown 或解释。`,
+    },
+  ];
+};
+
+export const normalizeVoiceDirection = ({ raw, doc, warnings = [] } = {}) => {
+  const items = extractSayBeatsWithContext(doc);
+  if (!items.length) return { entries: [], byIndex: new Map(), applied: 0, specialScenes: 0, demotedSpecialScenes: 0 };
+
+  const rawList = Array.isArray(raw)
+    ? raw
+    : (isObj(raw) && Array.isArray(raw.lines) ? raw.lines
+      : isObj(raw) && Array.isArray(raw.directions) ? raw.directions : null);
+
+  if (!rawList || !rawList.length) {
+    return { entries: [], byIndex: new Map(), applied: 0, specialScenes: 0, demotedSpecialScenes: 0 };
+  }
+
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const matched = new Map();
+
+  for (let i = 0; i < rawList.length; i++) {
+    const entry = rawList[i];
+    if (!isObj(entry)) continue;
+    const rawId = s(entry.id || entry.line || entry.lineId);
+    let target = rawId ? byId.get(rawId) : null;
+    if (!target && i < items.length && !matched.has(items[i].beatIndex)) {
+      target = items[i];
+    }
+    if (!target || matched.has(target.beatIndex)) continue;
+
+    const emotion = typeof entry.emotion === "string" ? s(entry.emotion) : "";
+    const ttsCaption = typeof entry.ttsCaption === "string" ? sanitizeIrodoriCaption(entry.ttsCaption) : "";
+    const specialScene = entry.specialScene === true || String(entry.specialScene || "").trim().toLowerCase() === "true";
+    const ttsSpeed = entry.ttsSpeed !== undefined && entry.ttsSpeed !== null && entry.ttsSpeed !== ""
+      ? clampIrodoriSpeed(entry.ttsSpeed, { specialScene })
+      : undefined;
+    const ttsText = typeof entry.ttsText === "string" && s(entry.ttsText)
+      ? normalizeIrodoriSpeechText(entry.ttsText, { caption: ttsCaption, emotion })
+      : "";
+
+    if (!emotion && !ttsCaption && ttsSpeed === undefined && !specialScene && !ttsText) continue;
+
+    matched.set(target.beatIndex, {
+      id: target.id,
+      beatIndex: target.beatIndex,
+      text: target.text,
+      ...(emotion ? { emotion } : {}),
+      ...(ttsCaption ? { ttsCaption } : {}),
+      ...(ttsSpeed !== undefined ? { ttsSpeed } : {}),
+      ...(specialScene ? { specialScene: true } : { specialScene: false }),
+      ...(ttsText ? { ttsText } : {}),
+    });
+  }
+
+  // Enforce deterministic <= 15% specialScene budget across ALL say beats in the script.
+  const orderedSlots = items.map((item) => matched.get(item.beatIndex) || {
+    id: item.id, beatIndex: item.beatIndex, text: item.text, specialScene: false,
+  });
+  const capResult = capSpecialScenes(orderedSlots);
+  if (capResult.demoted > 0) {
+    warnings.push({
+      code: "specialSceneBudget",
+      message: `specialScene 超过 15% 上限（最多 ${capResult.maxAllowed} 句），已自动降级 ${capResult.demoted} 句为常态锁定音色`,
+    });
+  }
+
+  const entries = orderedSlots.filter((slot) => matched.has(slot.beatIndex));
+  return {
+    entries,
+    byIndex: matched,
+    applied: entries.length,
+    specialScenes: capResult.kept,
+    demotedSpecialScenes: capResult.demoted,
+  };
+};
+
+export const applyVoiceDirection = ({ doc, direction, warnings = [] } = {}) => {
+  const normalized = normalizeVoiceDirection({ raw: direction, doc, warnings });
+  if (!Array.isArray(doc?.beats) || !normalized.applied) return normalized;
+  for (const entry of normalized.entries) {
+    const beat = doc.beats[entry.beatIndex];
+    if (!isObj(beat) || !("say" in beat)) continue;
+    if (entry.emotion) beat.emotion = entry.emotion;
+    if (entry.ttsCaption) beat.ttsCaption = entry.ttsCaption;
+    if (entry.ttsSpeed !== undefined) beat.ttsSpeed = entry.ttsSpeed;
+    if (entry.specialScene === true) beat.specialScene = true;
+    else if ("specialScene" in beat) beat.specialScene = false;
+    if (entry.ttsText) beat.ttsText = entry.ttsText;
+  }
+  return normalized;
 };
