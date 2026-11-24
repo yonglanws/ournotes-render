@@ -44,7 +44,7 @@ const CURATED_EMOJI_RE = new RegExp(
 // Speaker-identity / age / gender / base-timbre phrases that fight reference audio + LoRA in Irodori-TTS.
 // Longest/most-specific patterns come first so compound phrases are removed cleanly without stray particles.
 const IDENTITY_PATTERNS = [
-  /(?:とても|少し|やや)?(?:若い|幼い|大人っぽい|大人の|中年の|年配の|落ち着いた|明るい|元気な|優しい|凛とした|クールな)?(?:女性|男性|少女|少年|女の子|男の子|女子高生|男子高校生|お姉さん|お兄さん|おばあさん|おじいさん|子供|子ども)(?:の)?(?:声質|声色|ボイス|声)?(?:で|の)?/gu,
+  /(?:とても|少し|やや)?(?:若い|幼い|大人っぽい|大人の|中年の|年配の|落ち着いた|明るい|元気な|優しい|凛とした|クールな)?(?:女性|男性|少女|少年|女の子|男の子|女子高生|男子高校生|お姉さん|お兄さん|おばあ?さん|おじい?さん|子供|子ども)(?:の)?(?:声質|声色|ボイス|声)?(?:で|の)?/gu,
   /(?:若い|幼い|低い|低めの|高い|高めの|太い|細い|アニメ調の?|アニメ|ロリ|イケボ|カワボ|少年|少女|中性的な?|ハスキーな?|透き通る|澄んだ|甘い|可愛[いく]?|かわいい|凛とした|大人っぽい)(?:声質|声色|声|ボイス)(?:で|の)?/gu,
   /(?:女声|男声|アニメ声|ロリ声|イケボ|カワボ|少年声|少女声)(?:で|の)?/gu,
   /\b(?:young|adult|teenage|old|elderly|little|high[- ]pitched|low[- ]pitched|deep|husky|cute|sweet|anime)\s+(?:female|male|woman|man|girl|boy)(?:'s)?\s*(?:voice|tone)?\b/giu,

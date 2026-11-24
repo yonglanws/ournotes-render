@@ -387,9 +387,10 @@ export class IrodoriClient {
     const refs = lockTimbre && baseRefs.length ? baseRefs : activeRefs;
     const singleRef = lockTimbre && voice.baseRefAudioPath ? voice.baseRefAudioPath : voice.refAudioPath;
 
+    const normalizedText = normalizeIrodoriSpeechText(text, { caption: voice.caption, emotion: voice.emotion });
     const body = {
       model: String(d.model || "irodori-tts"),
-      input: text,
+      input: normalizedText,
       response_format: String(d.responseFormat || "wav"),
     };
     const rawSpeed = Number(voice.speed ?? this.config.speedFactor ?? 1);
@@ -442,10 +443,11 @@ export class IrodoriClient {
   async synthesize(text, voice, { signal = null } = {}) {
     if (!this.config.enabled) throw new TTSError("TTS is disabled");
     if (!hasVoiceReference(voice)) throw new TTSError(`no reference audio for ${voice.name || "the default voice"}`);
+    const normalizedText = normalizeIrodoriSpeechText(text, { caption: voice.caption, emotion: voice.emotion });
     // Last line of defense; synthesizeStory checks the language first so it can skip the line and keep the report.
-    if (!isJapaneseSpeechText(text))
-      throw new TTSError(`Irodori reads Japanese only; refusing "${String(text).slice(0, 30)}"`);
-    return this._cached(text, voice, signal);
+    if (!isJapaneseSpeechText(normalizedText))
+      throw new TTSError(`Irodori reads Japanese only; refusing "${String(normalizedText).slice(0, 30)}"`);
+    return this._cached(normalizedText, voice, signal);
   }
 
   async _cached(text, voice, signal) {

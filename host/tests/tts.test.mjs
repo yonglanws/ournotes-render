@@ -422,6 +422,10 @@ test("sanitizeIrodoriCaption strips speaker-identity/age/gender/timbre words and
     sanitizeIrodoriCaption("幼い声で、元気いっぱいに笑っている。"),
     "元気いっぱいに笑っている。",
   );
+  assert.equal(
+    sanitizeIrodoriCaption("おばさんの声で、おじさんみたいに優しく話している。"),
+    "みたいに優しく話している。",
+  );
   assert.equal(sanitizeIrodoriCaption("若い女性"), "");
   const longCap = "一、二、三、四、五、六。";
   assert.equal(sanitizeIrodoriCaption(longCap, { maxClauses: 4 }), "一、二、三、四、");
@@ -494,6 +498,12 @@ test("Irodori timbre-lock keeps base ref locked on normal lines and unlocks on s
   assert.equal(specialBody.speed, 0.86, "specialScene allows speed down to 0.85");
   assert.equal(specialBody.irodori.cfg_scale_caption, 3.6, "specialScene boosts cfg_scale_caption");
   assert.ok(specialBody.irodori.cfg_scale_speaker >= 4.5, "cfg_scale_speaker stays >= 4.5");
+
+  // Direct IrodoriClient.requestBody calls guard bare sokuon and unsafe ASMR emojis even outside synthesizeStory.
+  const gaspBody = client.requestBody("……っ", specialVoice);
+  assert.equal(gaspBody.input, "😭 うっ……", "direct requestBody guards bare sokuon");
+  const emojiBody = client.requestBody("あははっ🥵💋🤭、本当？", normalVoice);
+  assert.equal(emojiBody.input, "あははっ🤭、本当？", "direct requestBody strips unsafe ASMR emojis");
 });
 
 test("Irodori emotion judge accepts single-clip entry.refAudioPath without caption (line 581 bugfix)", async () => {
