@@ -7,8 +7,8 @@ import { LLMError } from "../ai/llm.js";
 import { directionBudgetFor } from "../ai/official-targets.js";
 import {
   applyVoiceDirection, buildDialogueMessages, balanceLineBreaks, buildStoryboardMessages, buildVoiceDirectionMessages,
-  enforceGroupShots, mergeStagedScript, normalizeDialogue, normalizeVoiceDirection, onStageProblems,
-  sanitizeOminousExpressions, spreadPositions, countDialogueChars,
+  enforceGroupShots, formatCanonGroundingBrief, mergeStagedScript, normalizeCastPlan, normalizeDialogue,
+  normalizeVoiceDirection, onStageProblems, sanitizeOminousExpressions, spreadPositions, countDialogueChars,
 } from "../ai/staged.js";
 import { quietLogger } from "./helpers.mjs";
 
@@ -1759,4 +1759,120 @@ test("staged pipeline runs Pass A/B adaptive RAG, grounds stages, attaches meta.
   assert.equal(out.normalization.dialogueLint.polished, true);
   assert.equal(out.meta.rag.mode, "hybrid");
   assert.equal(out.meta.rag.selectedCount, 2);
+});
+
+const UNDERSTANDING_DOC = {
+  explicitRequests: ["爱音把伞借给灯"],
+  implicitSubtext: "灯不想欠人情，嘴上推辞",
+  relationshipDynamic: "互相打趣又暗暗照顾",
+  emotionalArc: "轻快拌嘴到安静收尾",
+  turningPoint: "看见灯的谱子被雨打湿，爱音收起玩笑语气",
+  openingMotif: "便利店门口的塑料伞架",
+  closingCallback: "灯把伞收好，说明天在天台还",
+  characterGoals: [{ cast: "a", wants: "把伞塞给对方", hides: "担心被说多管闲事" }],
+  canonHooks: ["水濑女子学园天台"],
+  avoidList: ["避免说教总结"],
+};
+
+test("normalizeCastPlan parses turningPoint/motif/callback/characterGoals and stays backward compatible", () => {
+  const plan = normalizeCastPlan(
+    { ...CAST_DOC, understanding: UNDERSTANDING_DOC },
+    { catalog: CATALOG, request: { prompt: "雨天放学后便利店门口" }, config: STAGED_CONFIG },
+  );
+  assert.ok(plan?.understanding);
+  assert.equal(plan.understanding.turningPoint, UNDERSTANDING_DOC.turningPoint);
+  assert.equal(plan.understanding.openingMotif, UNDERSTANDING_DOC.openingMotif);
+  assert.equal(plan.understanding.closingCallback, UNDERSTANDING_DOC.closingCallback);
+  assert.deepEqual(plan.understanding.characterGoals, [
+    { cast: "a", wants: "把伞塞给对方", hides: "担心被说多管闲事" },
+  ]);
+
+  const legacy = normalizeCastPlan(CAST_DOC, { catalog: CATALOG, request: {}, config: STAGED_CONFIG });
+  assert.ok(legacy);
+  assert.equal(legacy.understanding, null, "plans without understanding still parse");
+});
+
+test("formatCanonGroundingBrief keeps user prompt, drama anchors, canon facts and voice samples in clean sections", () => {
+  const plan = normalizeCastPlan(
+    { ...CAST_DOC, understanding: UNDERSTANDING_DOC },
+    { catalog: CATALOG, request: {}, config: STAGED_CONFIG },
+  );
+  const firstLine = "这是第一行完整摘录，用来确认长摘录只按整行保留，绝不在句子中间被切断。";
+  const secondLine = "这是第二行完整摘录，预算不足时整行丢弃，而不是留下半句话。";
+  const ragContext = {
+    promptBlock: "legacy-prompt-block",
+    sections: {
+      canonPlot: [{ text: `${firstLine}\n${secondLine}` }],
+      worldviewLore: [],
+      dialogueVoice: [{ text: "灯：……伞忘带了。\n爽世：一起撑吧。" }],
+    },
+  };
+  const scene = "雨天放学后，爱音在便利店门口把伞塞给灯。";
+  const brief = formatCanonGroundingBrief({ request: { prompt: scene }, plan, ragContext, stage: "dialogue", maxChars: 40 });
+  assert.match(brief, /## 用户原始需求/);
+  assert.ok(brief.includes(scene));
+  assert.match(brief, /中段转折点/);
+  assert.match(brief, /便利店门口的塑料伞架/);
+  assert.match(brief, /### 相关官方剧情与事件参考/);
+  assert.ok(brief.includes(firstLine));
+  assert.ok(!brief.includes(secondLine), "over-budget excerpt is dropped whole, never split");
+  assert.ok(!brief.includes("legacy-prompt-block"), "sections take precedence over the legacy promptBlock");
+  for (const line of brief.split("\n")) {
+    if (!line.startsWith("这是第")) continue;
+    assert.ok([firstLine, secondLine].includes(line), `partial line leaked: ${line}`);
+  }
+
+  const full = formatCanonGroundingBrief({ request: { prompt: scene }, plan, ragContext, stage: "dialogue", maxChars: 4000 });
+  assert.match(full, /### 官方对白口吻样本/);
+  assert.match(full, /一起撑吧/);
+  assert.match(full, /严禁照抄原句/);
+});
+
+test("staged and single prompts carry the original request, motif anchors, Our Notes DNA and the anti-cliche guardrails", () => {
+  const plan = normalizeCastPlan(
+    { ...CAST_DOC, understanding: UNDERSTANDING_DOC },
+    { catalog: CATALOG, request: {}, config: STAGED_CONFIG },
+  );
+  const prompt = "雨天放学后，爱音在便利店门口把伞塞给灯";
+  const request = { prompt, language: "zh-Hans", targetMinutes: 2 };
+  const dialogue = { title: "雨", lines: [
+    { id: "l1", say: "a", text: "今天也……一起练习吧。" },
+    { id: "l2", say: "b", text: "嗯。" },
+  ] };
+
+  const dialogueMessages = buildDialogueMessages({ plan, catalog: CATALOG, request, config: STAGED_CONFIG });
+  const dialogueText = dialogueMessages[1].content;
+  assert.ok(dialogueText.includes(prompt), "user prompt must survive Stage 1 paraphrasing");
+  assert.match(dialogueText, /中段转折点/);
+  assert.match(dialogueText, /便利店门口的塑料伞架/);
+  assert.match(dialogueText, /角色化学反应/);
+  assert.match(dialogueText, /欲言又止/);
+  assert.doesNotMatch(dialogueText, /6 条以上/);
+  assert.match(dialogueText, /单行最多 22 个全角字符/);
+
+  const storyboardMessages = buildStoryboardMessages({ plan, dialogue, catalog: CATALOG, request, config: STAGED_CONFIG });
+  assert.match(storyboardMessages[1].content, /导演锚点/);
+  assert.match(storyboardMessages[1].content, /爱音把伞借给灯/);
+  assert.match(storyboardMessages[1].content, /对齐中段转折点/);
+
+  const doc = { beats: [{ scene: "stage_a", positions: { a: "left", b: "right" } }, { say: "a", text: "今天也……一起练习吧。" }, { say: "b", text: "嗯。" }] };
+  const voiceMessages = buildVoiceDirectionMessages({ plan, doc, request, config: STAGED_CONFIG });
+  assert.match(voiceMessages[1].content, /导演锚点/);
+  assert.match(voiceMessages[1].content, /声演规则/);
+  assert.match(voiceMessages[1].content, /爱音把伞借给灯/);
+
+  const singleMessages = buildStoryMessages({
+    catalog: CATALOG,
+    request,
+    config: CONFIG,
+    plan,
+    ragContext: { promptBlock: "### 角色口吻与互动对白样本\n灯: ……伞忘带了。" },
+  });
+  const singleText = singleMessages[1].content;
+  assert.match(singleText, /官方质感与反 AI 套话/);
+  assert.match(singleText, /导演锚点/);
+  assert.match(singleText, /便利店门口的塑料伞架/);
+  assert.match(singleText, /## 官方剧情与设定参考/);
+  assert.match(singleText, /严禁照抄原句或复述原事件/);
+  assert.ok(singleText.includes(prompt));
 });

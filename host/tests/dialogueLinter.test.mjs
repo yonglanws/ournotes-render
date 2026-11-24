@@ -83,3 +83,156 @@ test("lintDialogue detects uniform cadence and excessive exclamation density", (
   assert.ok(codes.has("excessiveExclamation"));
   assert.equal(report.shouldPolish, true);
 });
+
+const understanding = (overrides = {}) => ({
+  explicitRequests: [],
+  implicitSubtext: "",
+  relationshipDynamic: "",
+  emotionalArc: "",
+  canonHooks: [],
+  avoidList: [],
+  ...overrides,
+});
+
+test("lintDialogue flags explicit requests and canon hooks that never land in the dialogue", () => {
+  const plan = {
+    cast: [
+      { id: "anon", name: "千早爱音" },
+      { id: "tomori", name: "高松灯" },
+    ],
+    understanding: understanding({
+      explicitRequests: ["爱音把伞借给灯"],
+      canonHooks: ["水濑女子学园天台"],
+    }),
+  };
+  const missed = lintDialogue({
+    lines: [
+      { id: "l1", say: "anon", text: "今天也一起练习吧。" },
+      { id: "l2", say: "tomori", text: "……嗯。" },
+    ],
+  }, { plan });
+  const gaps = missed.issues.filter((i) => i.code === "promptCoverageGap");
+  assert.equal(gaps.length, 2, "one request gap + one aggregated canon-hook gap");
+  assert.ok(gaps.some((i) => i.message.includes("爱音把伞借给灯")));
+  assert.equal(missed.shouldPolish, true);
+
+  const covered = lintDialogue({
+    lines: [
+      { id: "l1", say: "anon", text: "伞我借你，明天在天台还我就行。" },
+      { id: "l2", say: "tomori", text: "……嗯。" },
+    ],
+  }, { plan });
+  assert.equal(covered.issues.filter((i) => i.code === "promptCoverageGap").length, 0);
+});
+
+test("lintDialogue flags a six-line lecture wall and duo speaker imbalance", () => {
+  const wall = lintDialogue({
+    lines: Array.from({ length: 6 }, (_, i) => ({
+      id: `l${i + 1}`,
+      say: i % 2 ? "b" : "a",
+      text: `我觉得这件事情其实应该从头到尾再认真想一遍才不会后悔吧，毕竟我们都走到这里了第${i}次`,
+    })),
+  });
+  assert.ok(wall.issues.some((i) => i.code === "monologueOverload"));
+
+  const imbalance = lintDialogue({
+    lines: Array.from({ length: 12 }, (_, i) => ({
+      id: `l${i + 1}`,
+      say: i < 10 ? "a" : "b",
+      text: i < 10 ? "嗯。" : "……你也说够了吧。",
+    })),
+  });
+  assert.ok(imbalance.issues.some((i) => i.code === "speakerImbalance"));
+});
+
+test("lintDialogue flags templated sentence openers", () => {
+  const report = lintDialogue({
+    lines: [
+      { id: "l1", say: "a", text: "其实我昨天就想说了。" },
+      { id: "l2", say: "b", text: "嗯？" },
+      { id: "l3", say: "a", text: "其实那段旋律我偷偷改过。" },
+      { id: "l4", say: "b", text: "……" },
+      { id: "l5", say: "a", text: "其实你不用勉强自己。" },
+      { id: "l6", say: "b", text: "我知道。" },
+    ],
+  });
+  const openers = report.issues.filter((i) => i.code === "repetitiveOpener");
+  assert.equal(openers.length, 1);
+  assert.equal(openers[0].lineId, "l5", "flag the last repetition");
+});
+
+test("lintDialogue catches expanded AI cliches and surname misaddress", () => {
+  const plan = {
+    cast: [
+      { id: "anon", name: "千早爱音" },
+      { id: "tomori", name: "高松灯" },
+    ],
+    pairwiseAddress: [{ from: "anon", to: "tomori", zh: "小灯" }],
+  };
+  const report = lintDialogue({
+    lines: [
+      { id: "l1", say: "anon", text: "经过今天的练习，让我们更加明白彼此了。" },
+      { id: "l2", say: "tomori", text: "……" },
+      { id: "l3", say: "anon", text: "高松，你今天怎么这么安静？" },
+      { id: "l4", say: "tomori", text: "心里暖暖的，有你在真好。" },
+    ],
+  }, { plan });
+  assert.ok(report.issues.filter((i) => i.code === "therapyCliche").length >= 2);
+  const mismatch = report.issues.find((i) => i.code === "addressMismatch");
+  assert.ok(mismatch);
+  assert.equal(mismatch.lineId, "l3");
+  assert.match(mismatch.message, /姓氏「高松」/);
+});
+
+test("buildDialoguePolishMessages carries the user prompt, persona voice baseline, motif anchors and canon voice samples", () => {
+  const plan = {
+    title: "雨天",
+    event: "便利店门口等雨停",
+    tone: "温柔",
+    cast: [
+      { id: "anon", model: "m_a", name: "千早爱音" },
+      { id: "tomori", model: "m_b", name: "高松灯" },
+    ],
+    pairwiseAddress: [{ from: "anon", to: "tomori", zh: "小灯" }],
+    understanding: understanding({
+      explicitRequests: ["爱音把伞借给灯"],
+      turningPoint: "看见灯的谱子被雨打湿，爱音收起玩笑语气",
+      openingMotif: "便利店门口的塑料伞架",
+      closingCallback: "灯把伞收好，说明天再还",
+    }),
+  };
+  const config = {
+    story: {
+      personas: [
+        { name: "千早爱音", prompt: "爱音说话轻快，喜欢拖长音逗人，被认真回应时会突然小声。" },
+      ],
+    },
+  };
+  const dialogue = {
+    lines: [
+      { id: "l1", say: "anon", text: "其实我一直想说，谢谢你总是这么温柔。" },
+      { id: "l2", say: "tomori", text: "……嗯。" },
+    ],
+  };
+  const report = lintDialogue(dialogue, { plan });
+  const messages = buildDialoguePolishMessages({
+    plan,
+    dialogue,
+    lintReport: report,
+    config,
+    request: { prompt: "雨天放学后，爱音在便利店门口把伞塞给小灯" },
+    ragContext: { sections: { dialogueVoice: [{ text: "爱音：诶——？\n你怎么又没带伞。" }] } },
+  });
+  const text = messages[1].content;
+  assert.match(text, /## 用户原始需求/);
+  assert.match(text, /把伞塞给小灯/, "verbatim user prompt reaches the polish stage");
+  assert.match(text, /## 说话者口吻基线/);
+  assert.match(text, /爱音说话轻快/, "persona voice baseline for the flagged speaker");
+  assert.match(text, /便利店门口的塑料伞架/, "opening motif anchor");
+  assert.match(text, /明天再还/, "closing callback anchor");
+  assert.match(text, /## 官方口吻参照/);
+  assert.match(text, /诶——？/);
+  assert.match(text, /★需修改/);
+  assert.match(text, /l2 \[上下文/);
+  assert.match(messages[0].content, /外科手术式改写/);
+});
