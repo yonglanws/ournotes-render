@@ -23,7 +23,7 @@ import {
   MUSIC_STOP,
   PAN_MAX, PAN_MIN, PEDESTAL_MAX, PEDESTAL_MIN, POSITIONS, POST_EFFECT_PATTERN, ROLE_MAX, ROLE_MIN,
   SCENE_TRANSITIONS, SCRIPT_FORMAT, SHAKE_POWER_MAX, SHAKE_POWER_MIN, SIDE, SLOT_WORLD_X, STAGE_ENV_TYPES,
-  TALK_WINDOWS, TILT_MAX, TILT_MIN, TRACK_MAX, TRACK_MIN, ZOOM_MAX, ZOOM_MIN,
+  TALK_WINDOWS, TILT_MAX, TILT_MIN, TRACK_MAX, TRACK_MIN, TTS_SPEED_MAX, TTS_SPEED_MIN, ZOOM_MAX, ZOOM_MIN,
   clampTrack, closeSafeHalfWidth, easeFor, hasSpokenContent, transitionAssetName,
 } from "./grammar.js";
 
@@ -33,7 +33,7 @@ export {
   FOCUS_POINT_MAX, FOCUS_POINT_MIN, FONT_PRESETS, LOOK_MAX, LOOK_MIN, LOOK_STOP, MAX_ACTIONS, MOVE_DIRECTIONS,
   MUSIC_STOP, OFFICIAL_DURATION_MAX, PAN_MAX, PAN_MIN, PEDESTAL_MAX, PEDESTAL_MIN, POSITIONS, ROLE_MAX, ROLE_MIN,
   SCENE_TRANSITIONS, SCRIPT_FORMAT, SHAKE_POWER_MAX, SHAKE_POWER_MIN, SLOT_WORLD_X, STAGE_ENV_TYPES, TALK_WINDOWS,
-  TILT_MAX, TILT_MIN, TRACK_MAX, TRACK_MIN, ZOOM_MAX, ZOOM_MIN,
+  TILT_MAX, TILT_MIN, TRACK_MAX, TRACK_MIN, TTS_SPEED_MAX, TTS_SPEED_MIN, ZOOM_MAX, ZOOM_MIN,
   clampTrack, closeSafeHalfWidth, easeFor, hasSpokenContent, transitionAssetName,
 };
 
@@ -1022,6 +1022,27 @@ export const parseScript = (doc) => {
       if (zoom.duration !== undefined) beat.zoomDuration = zoom.duration;
       directionOf(b, beat, path, "say");
       beat.actions = actionsOf(b, path);
+      if ("emotion" in b) {
+        const emotion = text(b, "emotion", `${path}/emotion`, { empty: true });
+        if (emotion) beat.emotion = emotion;
+      }
+      if ("ttsText" in b) {
+        const ttsText = text(b, "ttsText", `${path}/ttsText`, { empty: true });
+        if (ttsText) beat.ttsText = ttsText;
+      }
+      if ("ttsCaption" in b) {
+        const ttsCaption = text(b, "ttsCaption", `${path}/ttsCaption`, { empty: true });
+        if (ttsCaption) beat.ttsCaption = ttsCaption;
+      }
+      if ("ttsSpeed" in b) {
+        const ttsSpeed = numberOf(b, "ttsSpeed", `${path}/ttsSpeed`,
+          { min: TTS_SPEED_MIN, max: TTS_SPEED_MAX, what: "ttsSpeed" });
+        if (ttsSpeed !== undefined) beat.ttsSpeed = ttsSpeed;
+      }
+      if ("specialScene" in b) {
+        const specialScene = booleanOf(b, "specialScene", `${path}/specialScene`, "specialScene");
+        if (specialScene !== undefined) beat.specialScene = specialScene;
+      }
     } else if (kind === "narrate") {
       beat.speaker = null;
       beat.text = text(b, "narrate", `${path}/narrate`, { required: true });

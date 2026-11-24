@@ -100,6 +100,8 @@ export const MAX_CAMERA_DURATION = 10;
 export const MAX_PAUSE = 60;
 export const MAX_ACTION_PAUSE = 10;
 export const HIDE_TALK_PAUSE_THRESHOLD = 0.6;
+export const TTS_SPEED_MIN = 0.25;
+export const TTS_SPEED_MAX = 4;
 
 export const FRAME_PATTERN = /^adv_frame_[A-Za-z0-9_/-]+$/;
 export const POST_EFFECT_PATTERN = /^adv_effect_posteffect_[A-Za-z0-9_/-]+$/;
@@ -133,6 +135,7 @@ export const BEAT_KEYS = {
     "frame", "frameAction", "frameDuration", "frameStop", "postEffect", "postEffectDuration", "postEffectStop",
     "brightness", "shake", "cameraShake", "cameraShakeFade", "cameraShakeStrength", "flash", "talkWindow",
     "se", "seDuration", "seDelay", "seStop", "motionFadeIn", "motionWait", "actions",
+    "emotion", "ttsText", "ttsCaption", "ttsSpeed", "specialScene",
   ],
   narrate: [
     "id", "narrate", "thought", "ignoreLipSync", "hideTalk", "focus", "camera", "track", "zoom", "zoomDuration",

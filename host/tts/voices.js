@@ -22,17 +22,21 @@ export const normName = (value) => foldName(String(value || "").normalize("NFKC"
 export const VOICE_KEYS = Object.freeze([
   "name", "characterName", "aliases", "refAudioPath", "refAudioPaths", "promptText", "promptLang",
   "gptWeightsPath", "sovitsWeightsPath", "loraAdapter", "caption", "speed", "numSteps",
+  "speakerKvScale", "speakerKvMinT", "speakerKvMaxLayers", "cfgScaleCaption", "cfgScaleSpeaker",
   "speedFactor", "temperature", "topK", "topP", "repetitionPenalty", "fragmentInterval", "emotions",
 ]);
 export const EMOTION_KEYS = Object.freeze([
   "label", "emotion", "refAudioPath", "refAudioPaths", "promptText", "promptLang", "loraAdapter", "caption",
-  "speed", "numSteps", "speedFactor", "temperature", "topK", "topP", "repetitionPenalty", "fragmentInterval",
+  "speed", "numSteps", "cfgScaleCaption", "cfgScaleSpeaker",
+  "speedFactor", "temperature", "topK", "topP", "repetitionPenalty", "fragmentInterval",
 ]);
 // `name`/`characterName` and `label`/`emotion` are synonyms so an MSST character block can be pasted as-is.
 const PATH_KEYS = ["refAudioPath", "promptText", "promptLang", "gptWeightsPath", "sovitsWeightsPath",
                    "loraAdapter", "caption"];
 const NUMBER_KEYS = {
   speedFactor: [0.5, 2, false], speed: [0.25, 4, false], numSteps: [1, 200, true],
+  speakerKvScale: [0, 3, false], speakerKvMinT: [0, 1, false], speakerKvMaxLayers: [0, 64, true],
+  cfgScaleCaption: [0, 10, false], cfgScaleSpeaker: [0, 10, false],
   temperature: [0, 2, false], topK: [1, 100, true], topP: [0, 1, false],
   repetitionPenalty: [0.5, 2, false], fragmentInterval: [0, 2, false],
 };

@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fontFamily } from "../scripts/lib/story-author/script.js";
 import { generateScript, prepareScript } from "./ai/storyWriter.js";
+import { ROOT } from "./config.js";
+import { createCanonRetriever } from "./rag/retriever.js";
 import { synthesizeStory, speakingLines } from "./tts/tts.js";
 import { composeWithVoices } from "./render/compile.js";
 import { buildSiteStory } from "./tools/site-story.mjs";
@@ -89,18 +91,37 @@ const createLinkedAbort = (parentSignal) => {
 };
 
 export class Pipeline {
-  constructor({ config, catalog, llm, tts, renderer, logger }) {
+  constructor({ config, catalog, llm, tts, renderer, rag = null, logger }) {
     this.config = config;
     this.catalog = catalog;
     this.llm = llm;
     this.tts = tts;
     this.renderer = renderer;
+    this.rag = rag;
     // The site is a shared directory: stories.json/site.json are read-modify-written by every site-format job.
     // Serialize that short step even when queue.concurrency > 1, so two renders cannot lose one story or pick the
     // same advId. TTS and rendering still overlap across jobs.
     this._siteWrite = Promise.resolve();
     this._ephemeralAdvSeq = 0;
     this.logger = logger;
+  }
+
+  _getRetriever() {
+    if (this.rag) return this.rag;
+    if (this.config?.llm?.rag?.enabled !== true) return null;
+    try {
+      this.rag = createCanonRetriever({
+        config: this.config,
+        personas: this.config.story?.personas || [],
+        rootDir: ROOT,
+        siteDir: this.catalog?.dir || this.config.paths?.siteFormat || this.config.paths?.site || "",
+        logger: this.logger,
+      });
+    } catch (e) {
+      this.logger?.warn?.(`RAG retriever init skipped (${e.message})`);
+      return null;
+    }
+    return this.rag;
   }
 
   // One writer at a time for the shared site index. The chain keeps running after a failed job (its error still
@@ -115,7 +136,7 @@ export class Pipeline {
     }
   }
 
-  async _synthesizeVoices({ script, catalog, req, signal, progress }) {
+  async _synthesizeVoices({ script, catalog, req, signal, progress, pairwiseAddress = null, jpExemplars = null }) {
     const ttsConfig = { ...this.config.tts, enabled: this.config.tts.enabled && req.tts,
                         translateForTts: this.config.llm.translateForTts };
     const lines = speakingLines(script, catalog);
@@ -124,6 +145,9 @@ export class Pipeline {
     if (ttsConfig.enabled && this.tts) {
       voices = await synthesizeStory({
         script, catalog, config: ttsConfig, client: this.tts.client, voiceBook: this.tts.voiceBook, llm: this.llm,
+        personas: this.config.story?.personas,
+        pairwiseAddress,
+        jpExemplars,
         signal, logger: this.logger, onProgress: (p, message) => progress("synthesizing", 0.25 + p * 0.3, message),
       });
     } else if (ttsConfig.enabled) {
@@ -169,7 +193,7 @@ export class Pipeline {
     };
     if (!req.prompt) throw new PipelineError("prompt is required", { status: 400, code: "bad_request" });
     const out = await generateScript({ llm: this.llm, catalog, request: req, config: this.config, logger: this.logger,
-      signal });
+      retriever: this._getRetriever(), signal });
     return { ok: true, script: out.doc, warnings: out.warnings || [], usage: out.usage || null,
       stages: out.stages ?? null, plan: out.plan ?? null, dialogue: out.dialogue ?? null };
   }
@@ -197,7 +221,7 @@ export class Pipeline {
     const catalog = await this.catalog.catalog({ manifest: req.base });
     const siteDir = this.catalog.dir || this.config.paths.siteFormat;
     progress("writing", 0.03, req.script ? "校验剧本" : "AI 编写剧本");
-    let script, doc, warnings = [];
+    let script, doc, warnings = [], pairwiseAddress = null, jpExemplars = null;
     let warm = null;
     try {
       if (req.script) {
@@ -213,17 +237,19 @@ export class Pipeline {
           { status: 503, code: "llm_missing" });
         warm = this._startWarm({ site: siteDir, siteEngine: true, signal });
         const out = await generateScript({ llm: this.llm, catalog, request: req, config: this.config, logger: this.logger,
-          signal, onProgress: (phase, p, message) => progress(phase, 0.03 + p * 0.2, message) });
+          retriever: this._getRetriever(), signal, onProgress: (phase, p, message) => progress(phase, 0.03 + p * 0.2, message) });
         script = out.script;
         doc = out.doc;
         warnings = out.warnings || [];
+        pairwiseAddress = out.plan?.pairwiseAddress || null;
+        jpExemplars = (out.ragContext?.sections?.dialogueVoice || []).map((x) => x.jpText).filter(Boolean);
       }
 
       const prepAbort = createLinkedAbort(signal);
       let synthOut;
       try {
         const ttsPromise = this._synthesizeVoices({
-          script, catalog, req, signal: prepAbort.signal, progress,
+          script, catalog, req, signal: prepAbort.signal, progress, pairwiseAddress, jpExemplars,
         }).catch((e) => {
           prepAbort.abort(e);
           throw e;
@@ -373,7 +399,7 @@ export class Pipeline {
           { status: 503, code: "llm_missing" });
         warm = this._startWarm({ site: siteDir, siteEngine: false, signal });
         const out = await generateScript({ llm: this.llm, catalog: siteCatalog, request: req, config: this.config, logger: this.logger,
-          signal, onProgress: (phase, p, message) => progress(phase, 0.03 + p * 0.2, message) });
+          retriever: this._getRetriever(), signal, onProgress: (phase, p, message) => progress(phase, 0.03 + p * 0.2, message) });
         script = out.script;
         doc = out.doc;
         warnings = out.warnings || [];

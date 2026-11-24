@@ -15,6 +15,9 @@ import {
   selectPromptCharacterGroups, selectPromptSounds,
 } from "./catalogSelection.js";
 import { frameLine, postEffectLine, transitionLine } from "./resourceLines.js";
+import {
+  capSpecialScenes, clampIrodoriSpeed, normalizeIrodoriSpeechText, sanitizeIrodoriCaption,
+} from "../tts/irodoriControl.js";
 
 const MAX_CAST = 3;
 
@@ -142,7 +145,7 @@ const castBlock = (plan) => plan.cast
 // Pass 1: cast and micro-event
 // ---------------------------------------------------------------------------
 
-export const buildCastMessages = ({ catalog, request, config }) => {
+export const buildCastMessages = ({ catalog, request, config, ragContext = null }) => {
   const language = request.language || catalog.language;
   const budget = lineBudgetFor(request, config);
   const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
@@ -169,13 +172,14 @@ export const buildCastMessages = ({ catalog, request, config }) => {
   });
   const fixed = config.story?.cast?.length
     ? "\n本单只允许从清单里的角色选（配置的 story.cast 已限定可用角色）。" : "";
+  const ragBlock = ragContext ? formatCanonGroundingBrief({ ragContext, stage: "cast", maxChars: 1500 }) : "";
 
   return [
     {
       role: "system",
       content: [
         "你是《BanG Dream! Our Notes》的编剧兼选角。",
-        "这是多轮写作的第一轮：只选角色、设计一个很小的具体事件，并给出剧情大纲。",
+        "这是多轮写作的第一轮：深度理解用户意图、选角色、设计一个很小的具体事件，并给出剧情大纲、角色互称（pairwiseAddress）与检索关键词（retrievalQueries）。",
         "不要写台词，不要写镜头、动作、表情或 BGM。只输出一个 JSON 对象。",
       ].join("\n"),
     },
@@ -187,7 +191,7 @@ ${request.prompt || "写一段安静的日常对话。"}
 - 语言：${language}
 - 目标时长：约 ${minutes(request, config)} 分钟，约 ${budget} 句台词（按官方有文本 Talk 行计；单集常见 ${OFFICIAL_TARGETS.textLinesPerEpisodeMin}~${OFFICIAL_TARGETS.textLinesPerEpisodeMax} 条，本场按时长换算）
 - 底本：${catalog.manifest}
-
+${ragBlock}
 ## 可选角色（每个角色列出全部服装；model 必须写完整 id）
 ${modelLines}
 ${fixed}
@@ -211,6 +215,9 @@ ${musicLines}
 - 大纲 4~6 条，每条一句话，写“发生什么”，不要写镜头，也不要写台词。
 - tone 是整场的整体情绪，只能从「温暖日常 / 认真谈心 / 轻松搞笑 / 安静内省 / 紧张不安 / 明亮庆祝 / 伤感离别」里选一个；必须和事件、大纲一致，不能因为开头一两句轻松就选成喜剧。
 - title 是短标题（不超过 12 个字），logline 一句话，event 是这一场的小事件。
+- 深度理解（understanding）：拆解用户明示要求（explicitRequests）、隐含潜台词（implicitSubtext）、角色关系张力（relationshipDynamic）、情绪弧线（emotionalArc）、中段转折点（turningPoint：情绪温度在哪一拍发生转折及原因）、开场日常意象（openingMotif：前 1~4 句出现的具体物件或感官细节）、收尾回扣（closingCallback：结尾 2~3 句如何轻巧呼应开场意象，替代说教总结）、各角色表里动机（characterGoals：想得到什么 vs 隐瞒什么）、可呼应的官方设定/事件钩子（canonHooks）以及需规避的雷区（avoidList）。
+- 角色互称（pairwiseAddress）：给出选中角色之间准确的中文称呼（zh）与日文称呼（ja，可选，供日语配音翻译对齐敬语与昵称）。
+- 检索词（retrievalQueries）：给下一轮 RAG 提供 2~3 条简短查询词（plot 剧情/事件、voice 角色互动口吻、worldview 地点/设定）。
 
 ## 输出 JSON
 {
@@ -222,12 +229,109 @@ ${musicLines}
   "cast": [
     { "id": "anon", "model": "模型 id", "name": "显示名", "role": "本场功能" }
   ],
-  "outline": ["开场……", "闲聊……", "发现/请求……", "情绪转一次……", "收尾……"]
+  "outline": ["开场……", "闲聊……", "发现/请求……", "情绪转一次……", "收尾……"],
+  "understanding": {
+    "explicitRequests": ["用户明确要求的元素"],
+    "implicitSubtext": "潜台词与未说出口的顾虑",
+    "relationshipDynamic": "两人当前的关系张力与距离感",
+    "emotionalArc": "开头试探 -> 中段轻微触动 -> 结尾自然收束",
+    "turningPoint": "中段发现对方留下的乐谱批注，语气从拘谨转为坦诚",
+    "openingMotif": "桌上逐渐变凉的罐装玉米浓汤",
+    "closingCallback": "离开前顺手把空罐扔进分类垃圾桶，轻描淡写约好明天排练",
+    "characterGoals": [
+      { "cast": "anon", "wants": "确认对方没生气", "hides": "担心自己拖了排练后腿" }
+    ],
+    "canonHooks": ["可自然带出的官方细节"],
+    "avoidList": ["避免说教总结、避免OOC"]
+  },
+  "pairwiseAddress": [
+    { "from": "anon", "to": "tomori", "zh": "灯", "ja": "燈" }
+  ],
+  "retrievalQueries": {
+    "plot": "相关剧情或地点关键词",
+    "voice": "出场角色互动与日常对话风格",
+    "worldview": "乐队或地点设定关键词"
+  }
 }
 
 只输出 JSON 对象本身，不要 markdown 或解释。`,
     },
   ];
+};
+
+const normalizeCharacterGoals = (raw) => {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === "string" && s(item)) {
+      out.push({ cast: "", wants: s(item).slice(0, 120), hides: "" });
+    } else if (isObj(item)) {
+      const cast = s(item.cast || item.id || item.speaker).slice(0, 40);
+      const wants = s(item.wants || item.goal || item.desire).slice(0, 120);
+      const hides = s(item.hides || item.secret || item.conceals).slice(0, 120);
+      if (wants || hides) out.push({ cast, wants, hides });
+    }
+    if (out.length >= 6) break;
+  }
+  return out;
+};
+
+const normalizeUnderstanding = (raw) => {
+  if (!isObj(raw)) return null;
+  const listOf = (v, limit = 6) => (Array.isArray(v) ? v.map((x) => s(x).slice(0, 120)).filter(Boolean).slice(0, limit) : []);
+  const out = {
+    explicitRequests: listOf(raw.explicitRequests),
+    implicitSubtext: s(raw.implicitSubtext).slice(0, 200),
+    relationshipDynamic: s(raw.relationshipDynamic).slice(0, 200),
+    emotionalArc: s(raw.emotionalArc).slice(0, 200),
+    turningPoint: s(raw.turningPoint).slice(0, 200),
+    openingMotif: s(raw.openingMotif).slice(0, 140),
+    closingCallback: s(raw.closingCallback).slice(0, 160),
+    characterGoals: normalizeCharacterGoals(raw.characterGoals),
+    canonHooks: listOf(raw.canonHooks),
+    avoidList: listOf(raw.avoidList),
+  };
+  const hasAny = out.explicitRequests.length || out.implicitSubtext || out.relationshipDynamic ||
+    out.emotionalArc || out.turningPoint || out.openingMotif || out.closingCallback ||
+    out.characterGoals.length || out.canonHooks.length || out.avoidList.length;
+  return hasAny ? out : null;
+};
+
+const normalizePairwiseAddress = (raw, cast) => {
+  if (!Array.isArray(raw) || !raw.length) return [];
+  const byId = new Map(cast.map((c) => [c.id, c.id]));
+  const byName = new Map(cast.map((c) => [lower(c.name), c.id]));
+  const resolveRef = (val) => {
+    const v = s(val);
+    if (!v) return "";
+    return byId.get(v) || byName.get(lower(v)) || v;
+  };
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!isObj(item)) continue;
+    const from = resolveRef(item.from);
+    const to = resolveRef(item.to);
+    const zh = s(item.zh || item.address || item.call).slice(0, 24);
+    const ja = s(item.ja || item.jp).slice(0, 24);
+    if (!from || !to || from === to || (!zh && !ja)) continue;
+    const key = `${from}->${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ from, to, ...(zh ? { zh } : {}), ...(ja ? { ja } : {}) });
+    if (out.length >= 12) break;
+  }
+  return out;
+};
+
+const normalizeRetrievalQueries = (raw) => {
+  if (!isObj(raw)) return {};
+  const out = {};
+  for (const key of ["plot", "voice", "worldview"]) {
+    const val = s(raw[key]).slice(0, 160);
+    if (val) out[key] = val;
+  }
+  return out;
 };
 
 // Accept a plan only when at least one known model came back; the caller falls back to the site's own cast otherwise.
@@ -286,6 +390,9 @@ export const normalizeCastPlan = (raw, { catalog, request, config }) => {
     },
     cast,
     outline,
+    understanding: normalizeUnderstanding(doc.understanding),
+    pairwiseAddress: normalizePairwiseAddress(doc.pairwiseAddress, cast),
+    retrievalQueries: normalizeRetrievalQueries(doc.retrievalQueries),
   };
 };
 
@@ -306,6 +413,9 @@ export const fallbackCastPlan = ({ catalog, request, config }) => {
     setting: { stage: "", location: "", music: "" },
     cast,
     outline: [],
+    understanding: null,
+    pairwiseAddress: [],
+    retrievalQueries: {},
   };
 };
 
@@ -313,7 +423,166 @@ export const fallbackCastPlan = ({ catalog, request, config }) => {
 // Pass 2: dialogue, with the full persona prompts of the selected cast only
 // ---------------------------------------------------------------------------
 
-export const buildDialogueMessages = ({ plan, catalog, request, config }) => {
+const formatUnderstandingBlock = (plan) => {
+  const parts = [];
+  const u = plan?.understanding;
+  if (u) {
+    const lines = [];
+    if (u.explicitRequests?.length) lines.push(`- 明示要求：${u.explicitRequests.join("；")}`);
+    if (u.implicitSubtext) lines.push(`- 潜台词与顾虑：${u.implicitSubtext}`);
+    if (u.relationshipDynamic) lines.push(`- 关系张力：${u.relationshipDynamic}`);
+    if (u.emotionalArc) lines.push(`- 情绪弧线：${u.emotionalArc}`);
+    if (u.turningPoint) lines.push(`- 中段转折点：${u.turningPoint}`);
+    if (u.openingMotif || u.closingCallback) {
+      lines.push(`- 意象与收尾回扣：开场「${u.openingMotif || "日常细节"}」→ 结尾「${u.closingCallback || "轻巧呼应"}」`);
+    }
+    if (u.characterGoals?.length) {
+      const nameOf = new Map((plan.cast || []).map((c) => [c.id, c.name]));
+      const goalRows = u.characterGoals.map((g) => {
+        const who = nameOf.get(g.cast) || g.cast || "角色";
+        return `${who}（想：${g.wants || "—"} / 藏：${g.hides || "—"}）`;
+      });
+      lines.push(`- 角色表里动机：${goalRows.join("；")}`);
+    }
+    if (u.canonHooks?.length) lines.push(`- 官方细节钩子：${u.canonHooks.join("；")}`);
+    if (u.avoidList?.length) lines.push(`- 避坑要求：${u.avoidList.join("；")}`);
+    if (lines.length) parts.push(`## 戏剧张力、转折与意象呼应\n${lines.join("\n")}`);
+  }
+  const addrs = Array.isArray(plan?.pairwiseAddress) ? plan.pairwiseAddress : [];
+  if (addrs.length) {
+    const nameOf = new Map((plan.cast || []).map((c) => [c.id, c.name]));
+    const rows = addrs.map((a) => {
+      const fromName = nameOf.get(a.from) || a.from;
+      const toName = nameOf.get(a.to) || a.to;
+      return `- ${fromName} → ${toName}：${a.zh || a.ja}${a.ja && a.zh ? `（日文：${a.ja}）` : ""}`;
+    });
+    parts.push(`## 角色互称（严格遵守，不要混用）\n${rows.join("\n")}`);
+  }
+  return parts.length ? `\n${parts.join("\n\n")}\n` : "";
+};
+
+/**
+ * Downstream-stage anchors taken from the cast pass: mid-scene turning point, opening motif,
+ * closing callback and the user's explicit asks. Keeps storyboard cuts, BGM stops, pause beats,
+ * motion peaks and voice-direction peaks on the planned beat instead of spreading them thin.
+ */
+const formatDirectingAnchors = (plan) => {
+  const u = plan?.understanding;
+  if (!u) return "";
+  const lines = [];
+  if (u.turningPoint) {
+    lines.push(`- 中段转折点（镜头/BGM/停顿/动作与声演峰值优先落在这里）：${u.turningPoint}`);
+  }
+  if (u.openingMotif) lines.push(`- 开场日常意象（前 1~4 句具体出现）：${u.openingMotif}`);
+  if (u.closingCallback) {
+    lines.push(`- 收尾回扣（结尾 2~3 句轻巧呼应，不要升华说教）：${u.closingCallback}`);
+  }
+  if (u.explicitRequests?.length) {
+    lines.push(`- 用户明示要求（必须演到位）：${u.explicitRequests.join("；")}`);
+  }
+  if (u.emotionalArc) lines.push(`- 整体情绪弧线：${u.emotionalArc}`);
+  return lines.length ? `\n## 导演锚点（选角阶段已规划，务必对齐）\n${lines.join("\n")}\n` : "";
+};
+
+const packExcerptsCleanly = (items, budget) => {
+  if (!Array.isArray(items) || !items.length || budget <= 0) return "";
+  const kept = [];
+  let used = 0;
+  for (const item of items) {
+    const t = String(typeof item === "string" ? item : item?.text || "").trim();
+    if (!t) continue;
+    if (kept.length && used + t.length + 2 > budget) break;
+    if (!kept.length && t.length > budget) {
+      // Truncate on line boundary, never mid-sentence inside a line.
+      const lines = t.split("\n");
+      const acc = [];
+      let len = 0;
+      for (const line of lines) {
+        if (acc.length && len + line.length + 1 > budget) break;
+        acc.push(line);
+        len += line.length + 1;
+      }
+      if (acc.length) {
+        kept.push(acc.join("\n"));
+        used += len;
+      }
+      break;
+    }
+    kept.push(t);
+    used += t.length + 2;
+  }
+  return kept.join("\n\n");
+};
+
+/**
+ * Clean section-bounded Canon & Prompt Grounding Brief (never slices mid-sentence):
+ * Separates verbatim user prompt, dramatic arc/motif, pairwiseAddress, and RAG canon excerpts.
+ */
+export const formatCanonGroundingBrief = ({
+  request = null,
+  plan = null,
+  ragContext = null,
+  stage = "dialogue",
+  maxChars = 2400,
+} = {}) => {
+  const blocks = [];
+  if (stage !== "cast" && request?.prompt) {
+    const promptLine = `用户原始提示词（必须忠实呼应，不要遗漏具体要求）：\n${String(request.prompt).trim()}`;
+    blocks.push(`## 用户原始需求\n${promptLine}`);
+  }
+
+  const understandingText = plan ? formatUnderstandingBlock(plan).trim() : "";
+  if (understandingText) blocks.push(understandingText);
+
+  const sections = ragContext?.sections;
+  const ragParts = [];
+  if (sections) {
+    let remaining = maxChars;
+    const plotText = packExcerptsCleanly(sections.canonPlot, Math.min(remaining, Math.round(maxChars * 0.45)));
+    if (plotText) {
+      ragParts.push(`### 相关官方剧情与事件参考（尊重事实连续性，不要当成背景解说背诵）\n${plotText}`);
+      remaining -= plotText.length;
+    }
+    const loreText = packExcerptsCleanly(sections.worldviewLore, Math.min(remaining, Math.round(maxChars * 0.35)));
+    if (loreText) {
+      ragParts.push(`### 世界观与角色补充设定\n${loreText}`);
+      remaining -= loreText.length;
+    }
+    if (stage !== "cast" && remaining > 120) {
+      const voiceText = packExcerptsCleanly(sections.dialogueVoice, remaining);
+      if (voiceText) {
+        ragParts.push(`### 官方对白口吻样本（只学习称呼、断句、潜台词与互动节奏，严禁照抄原句或复述原事件）\n${voiceText}`);
+      }
+    }
+  } else if (ragContext?.promptBlock) {
+    // Fallback if a mock retriever only populated `promptBlock`.
+    const cleanBlock = packExcerptsCleanly([ragContext.promptBlock], maxChars);
+    if (cleanBlock) ragParts.push(cleanBlock);
+  }
+
+  if (ragParts.length) {
+    blocks.push(
+      `## 官方剧情与设定参考（仅作事实、关系与口吻参考，严禁照抄原句或复述原剧情）\n${ragParts.join("\n\n")}`,
+    );
+  }
+
+  return blocks.length ? `\n${blocks.join("\n\n")}\n` : "";
+};
+
+const formatWorldviewCues = (ragContext, maxChars = 600) => {
+  const lore = ragContext?.sections?.worldviewLore;
+  if (!Array.isArray(lore) || !lore.length) return "";
+  let out = "";
+  for (const item of lore) {
+    const t = String(item?.text || "").trim();
+    if (!t) continue;
+    if (out && out.length + t.length + 2 > maxChars) break;
+    out = out ? `${out}\n\n${t}` : t;
+  }
+  return out ? `\n## 地点与设定提示（仅作道具/氛围参考）\n${out}\n` : "";
+};
+
+export const buildDialogueMessages = ({ plan, catalog, request, config, ragContext = null }) => {
   const language = request.language || catalog.language;
   const index = modelIndex(catalog);
   const castLines = plan.cast.map((c) => {
@@ -364,6 +633,29 @@ export const buildDialogueMessages = ({ plan, catalog, request, config }) => {
     ],
   };
 
+  const groundingBrief = formatCanonGroundingBrief({
+    request, plan, ragContext, stage: "dialogue", maxChars: 2400,
+  });
+
+  const u = plan.understanding;
+  const nameOf = new Map((plan.cast || []).map((c) => [c.id, c.name]));
+  const craftAnchors = [
+    u?.openingMotif
+      ? `  - 开场意象：前 1~4 句让「${u.openingMotif}」以具体的动作、声音或触感出现，让物件先替角色承载情绪，不要用台词解释它。`
+      : "",
+    u?.turningPoint
+      ? `  - 中段转折：在「${u.turningPoint}」这一拍让语气或话题真正拐弯（抢话、突然安静、答非所问、说出真心话又马上岔开），转折前后各留一句短反应。`
+      : "",
+    u?.closingCallback
+      ? `  - 收尾回扣：结尾 2~3 句用「${u.closingCallback}」轻巧呼应开场意象，说完就收，不做总结陈词。`
+      : "",
+    u?.characterGoals?.length
+      ? `  - 表里动机：${u.characterGoals
+        .map((g) => `${nameOf.get(g.cast) || g.cast || "角色"}（想：${g.wants || "—"} / 藏：${g.hides || "—"}）`)
+        .join("；")}。隐瞒的部分只能从停顿、改口、转移话题里漏出来。`
+      : "",
+  ].filter(Boolean).join("\n");
+
   return [
     {
       role: "system",
@@ -372,6 +664,7 @@ export const buildDialogueMessages = ({ plan, catalog, request, config }) => {
         "这是多轮写作的第二轮：只写台词稿——谁在第几句说什么。",
         "不要写动作、表情、镜头、舞台、BGM 或旁白式描写；这些由第三轮分镜决定。",
         "台词稿会被逐字使用，分镜不会改一个字，所以这一轮只把“话”写对。只输出一个 JSON 对象。",
+        "严禁 AI 说教腔与心理咨询式台词（如「其实我一直想说」「谢谢你总是这么温柔」「我终于明白了」「不管发生什么都在一起」）；用具体物件、停顿、打断和未说完的话展现情绪。",
         config.llm?.systemPrompt || "",
       ].filter(Boolean).join("\n"),
     },
@@ -384,7 +677,7 @@ ${plan.logline ? `一句话：${plan.logline}` : ""}
 ${plan.setting?.location ? `地点：${plan.setting.location}` : ""}
 出场角色：
 ${castBlock(plan)}
-
+${groundingBrief}
 ## 大纲（参考，不必逐条对应）
 ${outline}
 
@@ -406,7 +699,9 @@ ${castLines}
 - 只写说出口的话。不要括号动作（例如「（笑）」）、不要「她转过头」这类叙述；唯一的例外是 narrate。
 - narrate 全场 0~2 条，用「（……）」这种短句，放在开场、沉默反应或收尾；不要用旁白推进剧情。
 - 允许重复对方的话、停顿、欲言又止；不要每句都完整主谓宾。
-- 结尾用一句短话、一个没说完的句子或一句日常收束，不要总结主题，不要写“未完待续”。
+- 角色化学反应：允许抢话、听错、各说各的再重新对上、用口头禅或昵称互怼；不要每句都接得严丝合缝像在念对白稿。
+- 全片至少 3~4 处把话说到一半改成破折号或省略号，或先答非所问再绕回来。
+- 结尾用一句短话、一个没说完的句子或一句日常收束，不要总结主题，不要写“未完待续”。${craftAnchors ? `\n${craftAnchors}` : ""}
 - 台词里不要提镜头、分镜、BGM 或“场景”。
 
 ## 写完后自检（不要输出自检过程）
@@ -601,6 +896,118 @@ export const buildDialogueRepairMessages = ({ plan, catalog, request, config, pr
   ];
 };
 
+export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config = {}, request = null, ragContext = null }) => {
+  const flaggedSet = new Set(lintReport?.flaggedLineIds || []);
+  const lines = Array.isArray(dialogue?.lines) ? dialogue.lines : [];
+  const nameOf = new Map((plan?.cast || []).map((c) => [c.id, c.name]));
+
+  const includeIdx = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (flaggedSet.has(lines[i]?.id)) {
+      if (i > 0) includeIdx.add(i - 1);
+      includeIdx.add(i);
+      if (i + 1 < lines.length) includeIdx.add(i + 1);
+    }
+  }
+  const snippet = [...includeIdx].sort((a, b) => a - b).map((i) => {
+    const l = lines[i];
+    const mark = flaggedSet.has(l.id) ? "★需修改" : "上下文";
+    if (l.narrate) return `- ${l.id} [${mark} | narrate] ${l.narrate.replace(/\n/g, " ⏎ ")}`;
+    return `- ${l.id} [${mark} | ${nameOf.get(l.say) || l.say}] ${l.text.replace(/\n/g, " ⏎ ")}`;
+  }).join("\n");
+
+  const issueList = (lintReport?.issues || [])
+    .map((iss) => `- ${iss.lineId} [${iss.code}] ${iss.message}`)
+    .join("\n");
+
+  // Persona voice baseline for the speakers actually being rewritten, so a surgical polish cannot
+  // flatten everyone into the same gentle register.
+  const voiceRows = [];
+  const flaggedSpeakers = new Set(
+    lines.filter((l) => flaggedSet.has(l.id) && l.say).map((l) => l.say),
+  );
+  for (const castId of flaggedSpeakers) {
+    const member = (plan?.cast || []).find((c) => c.id === castId);
+    if (!member) continue;
+    const entry = personaEntryFor(config.story?.personas, { id: member.model, name: member.name });
+    const persona = dialoguePersonaPrompt(entry).replace(/\s+/g, " ").trim();
+    if (persona) voiceRows.push(`- ${member.name}：${persona.slice(0, 420)}`);
+  }
+  const voiceBlock = voiceRows.length
+    ? `## 说话者口吻基线（改写必须保持这个人说话的样子）\n${voiceRows.join("\n")}\n\n`
+    : "";
+
+  const userPrompt = packExcerptsCleanly([request?.prompt || ""], 900);
+  const canonVoice = packExcerptsCleanly(ragContext?.sections?.dialogueVoice || [], 900);
+
+  return [
+    {
+      role: "system",
+      content: [
+        "你是《BanG Dream! Our Notes》的台词润色编辑。",
+        "只对标有「★需修改」的台词做外科手术式改写，消除 AI 说教腔、括号动作泄露、总结式收尾或节奏单调；严禁增删句数、严禁改换说话人、严禁改动未标记的台词。",
+        "只输出一个 JSON 对象：{\"replacements\":[{\"id\":\"l5\",\"text\":\"改写后的台词\"}]}。",
+        config.llm?.systemPrompt || "",
+      ].filter(Boolean).join("\n"),
+    },
+    {
+      role: "user",
+      content: `## 场景与关系
+小事件：${plan?.event || ""}
+整体情绪：${plan?.tone || "温暖日常"}
+${formatDirectingAnchors(plan)}${formatUnderstandingBlock(plan)}${
+        userPrompt ? `## 用户原始需求\n${userPrompt}\n\n` : ""
+      }${voiceBlock}${
+        canonVoice
+          ? `## 官方口吻参照（只学称呼、断句、停顿与潜台词，严禁照抄原句）\n${canonVoice}\n\n`
+          : ""
+      }## 检测到的问题
+${issueList}
+
+## 相关台词片段
+${snippet}
+
+## 改写要求
+- 保持该说话者的语感（口头禅、句尾习惯、称呼方式）；不要把所有人改成同一种温和口吻。
+- 若问题写着「用户明示要求」或「官方钩子」，就把缺失的人/物/事自然带进这一句（用具体名词，不要另起一段解释）。
+- 若问题是结尾说教，就用开场意象或日常小约定轻巧回扣，不作总结陈词。
+- 每行不超过 22 个全角字符，单条最多 2 行。
+
+请只改写标有「★需修改」的台词 id，保持原剧情、人设与句数不变。只输出 JSON 对象本身，不要 markdown 或解释。`,
+    },
+  ];
+};
+
+export const applyDialoguePolish = ({ dialogue, raw, allowedIds = null }) => {
+  if (!dialogue || !Array.isArray(dialogue.lines) || !isObj(raw)) return null;
+  const list = Array.isArray(raw.replacements) ? raw.replacements
+    : (Array.isArray(raw.lines) ? raw.lines : null);
+  if (!list || !list.length) return null;
+
+  const allowed = allowedIds ? new Set(allowedIds) : null;
+  const byId = new Map();
+  for (const item of list) {
+    if (!isObj(item)) continue;
+    const id = s(item.id || item.line);
+    const text = cleanText(item.text);
+    if (!id || !text) continue;
+    if (allowed && !allowed.has(id)) continue;
+    byId.set(id, text);
+  }
+  if (!byId.size) return null;
+
+  let changed = 0;
+  const nextLines = dialogue.lines.map((line) => {
+    if (!line.say || !byId.has(line.id)) return { ...line };
+    const replacement = byId.get(line.id);
+    if (replacement === line.text) return { ...line };
+    changed++;
+    return { ...line, text: replacement };
+  });
+  if (!changed) return null;
+  return { ...dialogue, lines: nextLines, _polishedCount: changed };
+};
+
 // ---------------------------------------------------------------------------
 // Pass 3: storyboard for a finished dialogue
 // ---------------------------------------------------------------------------
@@ -646,7 +1053,7 @@ const storyboardExample = ({ plan, dialogue, catalog }) => {
   return { beats };
 };
 
-export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, config, planNotes = "" }) => {
+export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, config, planNotes = "", ragContext = null }) => {
   const index = modelIndex(catalog);
   const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
   const queryText = [request.prompt, plan.event, plan.logline, plan.setting?.location].filter(Boolean).join(" ");
@@ -716,8 +1123,9 @@ export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, conf
 小事件：${plan.event || request.prompt || "一段日常对话。"}
 ${plan.logline ? `一句话：${plan.logline}` : ""}
 整体情绪：${plan.tone || "温暖日常"}
-出场角色：
+${formatDirectingAnchors(plan)}出场角色：
 ${castBlock(plan)}
+${formatWorldviewCues(ragContext, 600)}
 
 ## 官方节奏（30 部官方样本：8 部本地章节 + 22 部双人友情戏）
 - 台词：整条台词常见 1~${OFFICIAL_TARGETS.lineCharsP90} 字（均值 ${fixed(OFFICIAL_TARGETS.lineCharsMean, 1)} 字、p90 ${OFFICIAL_TARGETS.lineCharsP90} 字），换行片段均值 ${fixed(OFFICIAL_TARGETS.segmentCharsMean, 1)} 字；约 ${pct(OFFICIAL_TARGETS.twoLineShare)}% 两行，三行以上不足 1%；2~6 字短反应约 ${pct(OFFICIAL_TARGETS.shortShare)}%。
@@ -788,6 +1196,7 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
 - **扩展运镜、演出特效与声音（按剧情动机使用，静坐对话可为 0，所有开关效果用完必收回）**：
   - 建议写 ${budgetCount(0, budget.pedestal)} 个 pedestal（蹲下找东西用 -0.25，静坐对话可为 0）、${budgetCount(0, budget.panV2)} 个 pan（多句倾诉/换组横移用 -12~12，ease "OutSine" 或 "Linear"，静坐对话可为 0）、${budgetCount(0, budget.dof)} 个 dof（背景虚化用 "dof": 0.5, "dofLayers": 0；**绝不虚化聚焦说话者**，角色 dofLayers 2 必须写 dofTarget 指向非说话者）、独立 look 最多 ${gaze.independentMax} 个（计入总视线）；Se 约 ${budget.se} 条（只能写上方清单 cue；(none) 时不写），Track 约 ${budget.track} 次（close 自动限幅 ±0.25）。
   - 动机触发：情绪转折用 ease "OutSine" + zoom + 背景 dof + bgm: "stop"；沉默停顿用 hideTalk: true + pause（>= 0.6s 自动隐藏对话窗）；省略号/心声设 thought: true / ignoreLipSync: true；蹲起/走位用 move {dir: "down"|"up", distance, duration} + focusTargetHead: true；歪头用 angle {z}；惊呼爆发用 shake {target: "ui", power: 3~5}；回忆独白用 postEffect / frame / brightness {target: "bg", value: 0.5} / fadeColor "#FFFFFF" / transition "dissolve"，结束时必须成对写 postEffectStop: true / frameStop: true / brightness 1 / look: "stop" / role: 0 / tilt: 0。
+- **对齐中段转折点**：把 BGM 停/换、pause、推近（close）、Pedestal/Pan 与动作峰值优先放在「导演锚点」里的转折点前后 1~3 句；开场意象句给一个安静的停顿或特写，收尾回扣句不要再加大动作或换机位。
 - 听者反应写进 actions（at: 0），**每句最多 1 条**，cast 必须是台上的其他角色；不要给说话者本人写 actions，也不要一句叠两个听者。
 - focus 优先写构图点/位置，角色 focus 只给 close 近景和情绪最重的 1~2 句；close / very-close 必须 focus 到角色 id 或该角色的位置，不要用 focus 5。track 只在换组/群像横移时写，-4~4，双人通常 0~1 次。
 - 没有合适的动作/表情/特效就省略字段，不要编清单之外的名字。
@@ -1819,4 +2228,206 @@ export const mergeStagedScript = ({ plan, dialogue, storyboard, catalog, request
       beats: merged,
     },
   };
+};
+
+// ---------------------------------------------------------------------------
+// Pass 4: voiceDirection (runs AFTER storyboard so vocal acting aligns with Live2D expressions & scene tone)
+// ---------------------------------------------------------------------------
+
+const extractSayBeatsWithContext = (doc) => {
+  const beats = Array.isArray(doc?.beats) ? doc.beats : [];
+  const cast = isObj(doc?.cast) ? doc.cast : {};
+  let currentScene = "";
+  let currentLocation = "";
+  const out = [];
+  let seq = 0;
+  for (let i = 0; i < beats.length; i++) {
+    const b = beats[i];
+    if (!isObj(b)) continue;
+    if ("scene" in b) {
+      currentScene = s(b.scene);
+      if (s(b.location)) currentLocation = s(b.location);
+      continue;
+    }
+    if (!("say" in b)) continue;
+    seq++;
+    const speakerId = s(b.say);
+    const speakerName = s(cast[speakerId]?.name) || speakerId;
+    const id = s(b.id) || `v${seq}`;
+    out.push({
+      id,
+      seq,
+      beatIndex: i,
+      beat: b,
+      speakerId,
+      speakerName,
+      text: s(b.text),
+      expression: s(b.expression),
+      motion: s(b.motion),
+      scene: currentLocation || currentScene,
+    });
+  }
+  return out;
+};
+
+export const buildVoiceDirectionMessages = ({ plan, doc, request = {}, config = {} }) => {
+  const items = extractSayBeatsWithContext(doc);
+  const emotionLabels = [
+    ...((config.tts?.emotion?.labels) || []),
+    ...((config.tts?.irodori?.emotionLabels) || []),
+  ].map((x) => s(x)).filter(Boolean);
+  const labelHint = emotionLabels.length
+    ? `优先从以下情绪标签中选择 emotion（也可在必要时写更贴切的简短中文情绪词）：${[...new Set(emotionLabels)].join("、")}`
+    : "emotion 填简短中文情绪标签（如：开心、温柔、紧张、害羞、惊讶、担忧、生气、伤心、低落、认真、调侃、安堵；只有在真正平淡过渡句才用「平静」）";
+
+  const lineList = items.map((item) => {
+    const visual = [
+      item.scene ? `scene=${item.scene}` : "",
+      item.expression ? `expression=${item.expression}` : "",
+      item.motion ? `motion=${item.motion}` : "",
+    ].filter(Boolean).join(", ");
+    return `- ${item.id} [${item.speakerName}${visual ? ` | ${visual}` : ""}] ${item.text.replace(/\n/g, " ⏎ ")}`;
+  }).join("\n");
+
+  const maxSpecial = items.length >= 7 ? Math.floor(items.length * 0.15) : Math.min(1, items.length);
+
+  return [
+    {
+      role: "system",
+      content: [
+        "你是《BanG Dream! Our Notes》的配音演出导演（Voice Director），负责为已经完成分镜的台词设计逐句语音表演方向（供 Irodori-TTS 合成）。",
+        "核心原则：两层情绪控制（常态锁定角色基础音色，仅靠细腻的日语表演描述 ttsCaption 与微调语速 ttsSpeed 表达情绪；仅在真正的高潮/崩溃/哭喊/耳语/回忆闪回句开启 specialScene: true）。",
+        "关键规则：",
+        "1. 声画一致：必须结合每句的 Live2D expression、motion、scene 与整场情绪 plan.tone 来定语气（例如 exp_sad/exp_cry 配哽咽颤抖，exp_angry 配紧绷急促，exp_shy 配局促羞怯，exp_surprised 配吸气惊愕，exp_smile 配温暖轻快）。",
+        "2. 禁止把情绪高峰或真情流露的台词默认标成「平静」或「落ち着いた、穏やかな口調」；道歉、颤抖、喊叫、质问、强忍泪水都必须给出贴合情境的细腻表演描述。",
+        "3. ttsCaption 必须是 2~4 个简短日语短语，只描述表演/情绪/呼吸/语速/紧张度/犹豫/温度（例：「少し照れながら、早口で慌てたように話している。」「深く傷つき、今にも泣き出しそうな様子で声が震えている。」）。",
+        "4. ttsCaption 严禁出现任何年龄、性别或基础音色词（严禁写：若い女性、大人の女性、少女、少年、女の子、男の子、女性、男性、幼い声、低い声、高い声、アニメ声等），因为角色音色已由参考音频与 LoRA 锁定。",
+        "5. ttsSpeed 常态范围 0.92~1.08（犹豫/低落/温柔放慢 0.92~0.96，急促/激动/慌张加快 1.03~1.08）；仅在 specialScene: true 时可用 0.85~1.18。",
+        `6. specialScene 默认 false；整场最多 ${maxSpecial} 句（不超过 15%）设为 true，只留给真正的高潮、爆发、哭泣、喊叫、贴耳低语或回忆闪回句。`,
+        "7. 只输出一个 JSON 对象，不要 markdown 或解释。",
+      ].join("\n"),
+    },
+    {
+      role: "user",
+      content: `## 这一场
+小事件：${plan?.event || request.prompt || "一段日常对话。"}
+${plan?.logline ? `一句话：${plan.logline}` : ""}
+整体情绪：${plan?.tone || "温暖日常"}
+${plan?.understanding?.relationshipDynamic ? `关系张力：${plan.understanding.relationshipDynamic}\n` : ""}${formatDirectingAnchors(plan)}出场角色：
+${plan ? castBlock(plan) : "(未提供)"}
+
+## 情绪标签说明
+${labelHint}
+
+## 已分镜台词（按顺序，含 Live2D 表情与动作）
+${lineList}
+
+## 声演规则
+- specialScene、最慢的语速与最不稳的气息优先落在「导演锚点」的中段转折点附近；开场意象句和收尾回扣句保持克制（常态语速、温柔或轻微情绪），不要提前把情绪拉满。
+- 每句 ttsCaption 要写出这句话独有的呼吸与停顿，不要整场复用同一条模板描述；同一角色相邻台词的语气要连贯，只在剧情真的转折时换档。
+
+## 输出 JSON
+{
+  "lines": [
+    {
+      "id": "${items[0]?.id || "v1"}",
+      "emotion": "温柔",
+      "ttsCaption": "少し照れながら、柔らかく温かい口調で話している。",
+      "ttsSpeed": 0.98,
+      "specialScene": false
+    }
+  ]
+}
+
+只输出 JSON 对象本身，不要 markdown 或解释。`,
+    },
+  ];
+};
+
+export const normalizeVoiceDirection = ({ raw, doc, warnings = [] } = {}) => {
+  const items = extractSayBeatsWithContext(doc);
+  if (!items.length) return { entries: [], byIndex: new Map(), applied: 0, specialScenes: 0, demotedSpecialScenes: 0 };
+
+  const rawList = Array.isArray(raw)
+    ? raw
+    : (isObj(raw) && Array.isArray(raw.lines) ? raw.lines
+      : isObj(raw) && Array.isArray(raw.directions) ? raw.directions : null);
+
+  if (!rawList || !rawList.length) {
+    return { entries: [], byIndex: new Map(), applied: 0, specialScenes: 0, demotedSpecialScenes: 0 };
+  }
+
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const matched = new Map();
+
+  for (let i = 0; i < rawList.length; i++) {
+    const entry = rawList[i];
+    if (!isObj(entry)) continue;
+    const rawId = s(entry.id || entry.line || entry.lineId);
+    let target = rawId ? byId.get(rawId) : null;
+    if (!target && i < items.length && !matched.has(items[i].beatIndex)) {
+      target = items[i];
+    }
+    if (!target || matched.has(target.beatIndex)) continue;
+
+    const emotion = typeof entry.emotion === "string" ? s(entry.emotion) : "";
+    const ttsCaption = typeof entry.ttsCaption === "string" ? sanitizeIrodoriCaption(entry.ttsCaption) : "";
+    const specialScene = entry.specialScene === true || String(entry.specialScene || "").trim().toLowerCase() === "true";
+    const ttsSpeed = entry.ttsSpeed !== undefined && entry.ttsSpeed !== null && entry.ttsSpeed !== ""
+      ? clampIrodoriSpeed(entry.ttsSpeed, { specialScene })
+      : undefined;
+    const ttsText = typeof entry.ttsText === "string" && s(entry.ttsText)
+      ? normalizeIrodoriSpeechText(entry.ttsText, { caption: ttsCaption, emotion })
+      : "";
+
+    if (!emotion && !ttsCaption && ttsSpeed === undefined && !specialScene && !ttsText) continue;
+
+    matched.set(target.beatIndex, {
+      id: target.id,
+      beatIndex: target.beatIndex,
+      text: target.text,
+      ...(emotion ? { emotion } : {}),
+      ...(ttsCaption ? { ttsCaption } : {}),
+      ...(ttsSpeed !== undefined ? { ttsSpeed } : {}),
+      ...(specialScene ? { specialScene: true } : { specialScene: false }),
+      ...(ttsText ? { ttsText } : {}),
+    });
+  }
+
+  // Enforce deterministic <= 15% specialScene budget across ALL say beats in the script.
+  const orderedSlots = items.map((item) => matched.get(item.beatIndex) || {
+    id: item.id, beatIndex: item.beatIndex, text: item.text, specialScene: false,
+  });
+  const capResult = capSpecialScenes(orderedSlots);
+  if (capResult.demoted > 0) {
+    warnings.push({
+      code: "specialSceneBudget",
+      message: `specialScene 超过 15% 上限（最多 ${capResult.maxAllowed} 句），已自动降级 ${capResult.demoted} 句为常态锁定音色`,
+    });
+  }
+
+  const entries = orderedSlots.filter((slot) => matched.has(slot.beatIndex));
+  return {
+    entries,
+    byIndex: matched,
+    applied: entries.length,
+    specialScenes: capResult.kept,
+    demotedSpecialScenes: capResult.demoted,
+  };
+};
+
+export const applyVoiceDirection = ({ doc, direction, warnings = [] } = {}) => {
+  const normalized = normalizeVoiceDirection({ raw: direction, doc, warnings });
+  if (!Array.isArray(doc?.beats) || !normalized.applied) return normalized;
+  for (const entry of normalized.entries) {
+    const beat = doc.beats[entry.beatIndex];
+    if (!isObj(beat) || !("say" in beat)) continue;
+    if (entry.emotion) beat.emotion = entry.emotion;
+    if (entry.ttsCaption) beat.ttsCaption = entry.ttsCaption;
+    if (entry.ttsSpeed !== undefined) beat.ttsSpeed = entry.ttsSpeed;
+    if (entry.specialScene === true) beat.specialScene = true;
+    else if ("specialScene" in beat) beat.specialScene = false;
+    if (entry.ttsText) beat.ttsText = entry.ttsText;
+  }
+  return normalized;
 };

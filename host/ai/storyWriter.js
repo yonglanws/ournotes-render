@@ -11,11 +11,14 @@ import { extractJson } from "./json.js";
 import { dialogueBudgetFor, FIXED_MIN_CHARS, FIXED_MIN_LINES } from "./official-targets.js";
 import { buildPlanMessages, buildQuickCastMessages, buildStoryMessages, MAX_PROMPT_MODELS } from "./prompt.js";
 import {
-  balanceLineBreaks, buildCastMessages, buildDialogueLengthPrompt, buildDialogueMessages,
-  buildDialogueRepairMessages, buildStoryboardMessages, buildStoryboardRepairMessages, fallbackCastPlan,
-  mergeStagedScript, modelIndex, normalizeCastPlan, normalizeDialogue, onStageProblems, resolveModel,
-  sanitizeOminousExpressions, spreadPositions, enforceGroupShots, countDialogueChars,
+  applyDialoguePolish, applyVoiceDirection, balanceLineBreaks, buildCastMessages, buildDialogueLengthPrompt,
+  buildDialogueMessages, buildDialoguePolishMessages, buildDialogueRepairMessages, buildStoryboardMessages,
+  buildStoryboardRepairMessages, buildVoiceDirectionMessages, fallbackCastPlan, mergeStagedScript, modelIndex,
+  normalizeCastPlan, normalizeDialogue, onStageProblems, resolveModel, sanitizeOminousExpressions, spreadPositions,
+  enforceGroupShots, countDialogueChars,
 } from "./staged.js";
+import { lintDialogue } from "./dialogueLinter.js";
+import { capSpecialScenes, clampIrodoriSpeed, sanitizeIrodoriCaption } from "../tts/irodoriControl.js";
 
 export class StoryWriterError extends Error {
   constructor(message, { details = null, cause = null, partial = null } = {}) {
@@ -49,6 +52,7 @@ const EXTRA_BEAT_FIELDS = [
   "postEffect", "postEffectDuration", "postEffectStop",
   "cameraShake", "cameraShakeFade", "cameraShakeStrength",
   "thought", "ignoreLipSync", "hideTalk", "motionFadeIn", "motionWait",
+  "emotion", "ttsText", "ttsCaption", "ttsSpeed", "specialScene",
 ];
 const EXTRA_NUMERIC_FIELDS = new Set([
   "zoom", "zoomDuration",
@@ -59,10 +63,11 @@ const EXTRA_NUMERIC_FIELDS = new Set([
   "look", "lookY", "lookDuration", "seDuration", "seDelay",
   "bgmFade", "bgmVolume", "bgmStart",
   "frameDuration", "postEffectDuration", "cameraShakeFade", "cameraShakeStrength", "motionFadeIn",
+  "ttsSpeed",
 ]);
 const EXTRA_BOOLEAN_FIELDS = new Set([
   "seStop", "thought", "ignoreLipSync", "hideTalk", "focusSharp", "focusTargetHead",
-  "frameStop", "postEffectStop", "motionWait",
+  "frameStop", "postEffectStop", "motionWait", "specialScene",
 ]);
 const asBoolean = (v) => (typeof v === "boolean" ? v
   : typeof v === "string" ? v.trim().toLowerCase() === "true"
@@ -223,7 +228,26 @@ const normalize = (raw, { catalog, request, config }) => {
         if (EXTRA_NUMERIC_FIELDS.has(key)) b[key] = asNumber(b[key]);
         else if (EXTRA_BOOLEAN_FIELDS.has(key)) b[key] = asBoolean(b[key]);
       }
+      if ("say" in b) {
+        if (typeof b.emotion === "string") {
+          const trimmed = b.emotion.trim();
+          if (trimmed) b.emotion = trimmed; else delete b.emotion;
+        }
+        if (typeof b.ttsText === "string") {
+          const trimmed = b.ttsText.trim();
+          if (trimmed) b.ttsText = trimmed; else delete b.ttsText;
+        }
+        if (typeof b.ttsCaption === "string") {
+          const clean = sanitizeIrodoriCaption(b.ttsCaption);
+          if (clean) b.ttsCaption = clean; else delete b.ttsCaption;
+        }
+        if (typeof b.ttsSpeed === "number" && Number.isFinite(b.ttsSpeed)) {
+          b.ttsSpeed = clampIrodoriSpeed(b.ttsSpeed, { specialScene: b.specialScene === true });
+        }
+      }
     }
+    const sayBeats = doc.beats.filter((b) => isObj(b) && "say" in b);
+    if (sayBeats.length) capSpecialScenes(sayBeats);
   }
   return doc;
 };
@@ -373,7 +397,27 @@ const combineUsage = (calls) => {
   return out;
 };
 
-const generateSingle = async ({ llm, catalog, request, config, logger, signal, onProgress = () => {} }) => {
+const summarizeRag = ({ castRag = null, dialogueRag = null, singleRag = null } = {}) => {
+  const primary = dialogueRag || singleRag || castRag;
+  if (!primary) return null;
+  return {
+    domain: primary.domain || "ournotes",
+    mode: primary.mode,
+    model: primary.model,
+    rerankMode: primary.rerankMode || "disabled",
+    rerankModel: primary.rerankModel || "",
+    rerankLatencyMs: (castRag?.rerankLatencyMs || 0) + (dialogueRag?.rerankLatencyMs || 0) + (singleRag?.rerankLatencyMs || 0),
+    expandedCount: primary.expandedCount || 0,
+    selectedCount: primary.selectedCount,
+    totalChars: primary.totalChars,
+    charBudget: primary.charBudget,
+    topScore: primary.topScore,
+    latencyMs: (castRag?.latencyMs || 0) + (dialogueRag?.latencyMs || 0) + (singleRag?.latencyMs || 0),
+    ...(castRag && dialogueRag ? { castSelectedCount: castRag.selectedCount, castChars: castRag.totalChars } : {}),
+  };
+};
+
+const generateSingle = async ({ llm, catalog, request, config, logger, signal, retriever = null, onProgress = () => {} }) => {
   const startedAt = Date.now();
   const stages = [];
   const stageWarnings = [];
@@ -398,6 +442,20 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, o
   const maxOnStage = maxOnStageOf(config);
   // single 只有一次主生成：先把大角色池缩到这场戏需要的几个人，主提示词只带他们的紧凑人设。
   const narrowed = await resolveFastCast({ catalog, request, config, llm, logger, signal });
+  let singleRag = null;
+  if (retriever && request.prompt) {
+    try {
+      singleRag = await retriever.retrieve({
+        prompt: request.prompt,
+        stage: "single",
+        cast: (narrowed.models || []).slice(0, maxOnStage).map((m) => ({ name: m.name, fullName: m.character })),
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`RAG single retrieval failed (${e.message}); continuing without canon context`);
+    }
+  }
   // Optional first pass: a short director's plan. It improves shot flow and acting; a failure only loses the notes.
   let plan = null;
   if (config.llm.directorPlan === true) {
@@ -411,7 +469,7 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, o
       logger.warn?.(`the director plan failed (${e.message}); writing the script without it`);
     }
   }
-  const messages = buildStoryMessages({ catalog: narrowed, request, config, plan });
+  const messages = buildStoryMessages({ catalog: narrowed, request, config, plan, ragContext: singleRag });
   onProgress("writing", 0, "AI 编写剧本");
   const site = siteFor(narrowed);
   const maxLines = Number(request.maxLines ?? config.story.maxLines ?? 120);
@@ -471,7 +529,11 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, o
           problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
         } else {
           logger.info?.(`script ok: ${lines} lines, ${parsed.script.cast.length} cast, ${warnings.length} warning(s)`);
-          return { script: parsed.script, doc, warnings, raw: answer.content, usage: answer.usage };
+          const ragMeta = summarizeRag({ singleRag });
+          return {
+            script: parsed.script, doc, warnings, raw: answer.content, usage: answer.usage,
+            ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: singleRag } : {}),
+          };
         }
       }
     }
@@ -501,18 +563,18 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, o
 // Three calls instead of one: cast -> dialogue (full persona prompts, selected cast only) -> storyboard. The repair
 // loop only asks for a new storyboard: the finished dialogue is restored verbatim after every merge. Every stage has
 // a fallback and reports into `stages`, so a caller can see which leg needed help.
-const generateStaged = async ({ llm, catalog, request, config, logger, signal, onProgress = () => {} }) => {
+const generateStaged = async ({ llm, catalog, request, config, logger, signal, retriever = null, onProgress = () => {} }) => {
   const runStartedAt = Date.now();
   const usages = [];
   const stages = [];
   const stageWarnings = [];
-  const ask = async (messages, label) => {
+  const ask = async (messages, label, opts = {}) => {
     if (signal?.aborted) throw signal.reason || new Error("aborted");
     const startedAt = Date.now();
     let usedLabel = label;
     let answer;
     try {
-      answer = await llm.json(messages, { signal, label });
+      answer = await llm.json(messages, { signal, label, ...opts });
     } catch (e) {
       if (signal?.aborted) throw signal.reason || e;
       if (!isTruncatedAnswer(e)) {
@@ -524,7 +586,7 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
       logger.warn?.(`${label}: answer truncated; retrying once`);
       usedLabel = `${label}-retry`;
       try {
-        answer = await llm.json(messages, { signal, label: usedLabel });
+        answer = await llm.json(messages, { signal, label: usedLabel, ...opts });
       } catch (retryError) {
         if (signal?.aborted) throw signal.reason || retryError;
         recordFailure(usedLabel, retryError, 2);
@@ -556,10 +618,25 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
     throw new StoryWriterError(`AI ${label}失败：${e.message}`, { cause: e, partial: e?.partial || null });
   };
 
+  // Pass A: Pre-Cast fast retrieval (0 extra LLM calls, capped <= 1500 chars)
+  let castRag = null;
+  if (retriever && request.prompt) {
+    try {
+      castRag = await retriever.retrieve({
+        prompt: request.prompt,
+        stage: "cast",
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`RAG Pass A (pre-cast) failed (${e.message}); continuing without pre-cast context`);
+    }
+  }
+
   onProgress("casting", 0.02, "AI 选角");
   let plan = null;
   try {
-    const answer = await ask(buildCastMessages({ catalog, request, config }), "cast");
+    const answer = await ask(buildCastMessages({ catalog, request, config, ragContext: castRag }), "cast");
     plan = normalizeCastPlan(extractJson(answer.content), { catalog, request, config });
     if (!plan) {
       markStageFailed("没有返回目录中的角色");
@@ -574,10 +651,34 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
   if (!plan) plan = fallbackCastPlan({ catalog, request, config });
   if (!plan.cast.length) throw new StoryWriterError("站点没有可用于选角的模型");
   if (request.title) plan.title = request.title;
+  if (!plan.understanding) {
+    logger.warn?.("cast stage returned no understanding; dialogue will rely on the raw prompt and canon excerpts only");
+  }
 
+  // Pass B: Post-Cast multi-facet adaptive retrieval using Stage 1 cast, event, outline, and retrievalQueries
+  let dialogueRag = null;
+  if (retriever && request.prompt) {
+    try {
+      dialogueRag = await retriever.retrieve({
+        prompt: request.prompt,
+        stage: "dialogue",
+        cast: plan.cast,
+        event: plan.event,
+        outline: plan.outline,
+        location: plan.setting?.location || "",
+        retrievalQueries: plan.retrievalQueries,
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`RAG Pass B (post-cast) failed (${e.message}); continuing without dialogue canon context`);
+    }
+  }
   onProgress("dialogue", 0.22, "AI 编写台词");
-  const dialogueAnswer = await ask(buildDialogueMessages({ plan, catalog, request, config }), "dialogue")
-    .catch((e) => failed("台词生成", e));
+  const dialogueAnswer = await ask(
+    buildDialogueMessages({ plan, catalog, request, config, ragContext: dialogueRag }),
+    "dialogue",
+  ).catch((e) => failed("台词生成", e));
   const dialogueRaw = extractJson(dialogueAnswer.content);
   let dialogue = normalizeDialogue({ raw: dialogueRaw, plan, request, config });
   if (!dialogue) {
@@ -692,6 +793,40 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
       }
     }
   }
+  // ---- 台词防说教/防套话检查与条件性单轮外科润色 ------------------------------------------------------------
+  const lintBefore = lintDialogue(dialogue, { plan });
+  const dialogueLintStats = { before: lintBefore.issueCount, after: lintBefore.issueCount, polished: false };
+  if (lintBefore.shouldPolish && config.llm?.polishDialogue !== false) {
+    onProgress("dialogue", 0.44, "AI 润色台词");
+    try {
+      const polishAnswer = await ask(
+        buildDialoguePolishMessages({ plan, dialogue, lintReport: lintBefore, config, request, ragContext: dialogueRag }),
+        "dialogue-polish",
+        { temperature: 0.35 },
+      );
+      const polished = applyDialoguePolish({
+        dialogue,
+        raw: extractJson(polishAnswer.content),
+        allowedIds: lintBefore.flaggedLineIds,
+      });
+      if (polished && polished.lines.length === dialogue.lines.length) {
+        const charsOk = !enforceDialogueLength || countDialogueChars(polished) >= Math.min(minDialogueChars, countDialogueChars(dialogue));
+        const lintAfter = lintDialogue(polished, { plan });
+        if (charsOk && lintAfter.issueCount < lintBefore.issueCount) {
+          dialogue = polished;
+          dialogueLintStats.after = lintAfter.issueCount;
+          dialogueLintStats.polished = true;
+          logger.info?.(`dialogue-polish accepted: issues ${lintBefore.issueCount} -> ${lintAfter.issueCount}`);
+        } else {
+          logger.info?.(`dialogue-polish discarded (issues ${lintBefore.issueCount} -> ${lintAfter.issueCount}, charsOk=${charsOk})`);
+        }
+      }
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`dialogue-polish failed (${e.message}); keeping original dialogue`);
+    }
+  }
+
   const breakBalance = balanceLineBreaks(dialogue);
   const lineBreakStats = {
     total: breakBalance.total, rawTwoLine: breakBalance.rawTwoLine, removed: breakBalance.removed,
@@ -702,12 +837,51 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
     stageWarnings.push(`台词换行已按官方两行比例调整（合并 ${breakBalance.removed} 条，拆分 ${breakBalance.added} 条）`);
 
   onProgress("storyboard", 0.48, "AI 设计分镜");
-  let answer = await ask(buildStoryboardMessages({ plan, dialogue, catalog, request, config }), "storyboard")
-    .catch((e) => failed("分镜生成", e));
+  let answer = await ask(
+    buildStoryboardMessages({ plan, dialogue, catalog, request, config, ragContext: dialogueRag }),
+    "storyboard",
+  ).catch((e) => failed("分镜生成", e));
   let storyboard = extractJson(answer.content);
   let merged = mergeStagedScript({ plan, dialogue, storyboard, catalog, request, config });
   let doc = normalize(merged.doc, { catalog, request, config });
   let mergeWarnings = merged.warnings;
+
+  const runVoiceDirection = async (finalDoc, parsedInitial) => {
+    const hasSay = Array.isArray(finalDoc?.beats) && finalDoc.beats.some((b) => isObj(b) && "say" in b);
+    if (config.llm?.voiceDirection === false || !hasSay) {
+      return { script: parsedInitial, doc: finalDoc, voiceDirection: null };
+    }
+    onProgress("voice-direction", 0.88, "AI 设计配音演出");
+    try {
+      const vdAnswer = await ask(
+        buildVoiceDirectionMessages({ plan, doc: finalDoc, request, config }),
+        "voice-direction",
+      );
+      const vdRaw = extractJson(vdAnswer.content);
+      const vdStats = applyVoiceDirection({ doc: finalDoc, direction: vdRaw, warnings: stageWarnings });
+      if (!vdStats.applied) {
+        logger.warn?.("voice-direction returned no usable entries; keeping storyboard without voice direction");
+      } else {
+        logger.info?.(`voice-direction: ${vdStats.applied} line(s) directed, ${vdStats.specialScenes} special scene(s)`);
+      }
+      const reparsed = parseScript(finalDoc);
+      const finalScript = reparsed.errors.length ? parsedInitial : reparsed.script;
+      return {
+        script: finalScript,
+        doc: finalDoc,
+        voiceDirection: {
+          applied: vdStats.applied,
+          specialScenes: vdStats.specialScenes,
+          demotedSpecialScenes: vdStats.demotedSpecialScenes,
+        },
+      };
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      stageWarnings.push(`配音演出方向生成失败，已跳过：${e.message}`);
+      logger.warn?.(`voice-direction failed (${e.message}); continuing without voice direction`);
+      return { script: parsedInitial, doc: finalDoc, voiceDirection: null };
+    }
+  };
 
   const site = siteFor(catalog);
   const maxOnStage = maxOnStageOf(config);
@@ -735,14 +909,19 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
         if (lines < 2) {
           problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
         } else {
+          const vd = await runVoiceDirection(doc, parsed.script);
+          const ragMeta = summarizeRag({ castRag, dialogueRag });
           logger.info?.(`script ok: ${lines} lines, ${plan.cast.length} cast, ${warnings.length} warning(s)`);
           return {
-            script: parsed.script, doc, warnings: [...stageWarnings, ...mergeWarnings, ...warnings], raw: answer.content,
+            script: vd.script, doc: vd.doc, warnings: [...stageWarnings, ...mergeWarnings, ...warnings], raw: answer.content,
             usage: combineUsage(usages), plan, dialogue, stages,
+            ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: dialogueRag || castRag } : {}),
             normalization: {
               pipeline: "staged", lineBreaks: lineBreakStats,
+              dialogueLint: dialogueLintStats,
               direction: merged.normalization?.direction || null,
               names: merged.normalization?.names || { repaired: 0, dropped: 0 },
+              ...(vd.voiceDirection ? { voiceDirection: vd.voiceDirection } : {}),
             },
           };
         }
@@ -786,13 +965,17 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, o
       markStageFailed("分镜经修复仍有错误，已退回无动作演出");
       stageWarnings.push("分镜不可用，已退回默认走位与无动作演出");
       logger.warn?.("storyboard unusable after repairs; falling back to bare lines");
+      const vd = await runVoiceDirection(bareDoc, parsed.script);
+      const ragMeta = summarizeRag({ castRag, dialogueRag });
       return {
-        script: parsed.script, doc: bareDoc, warnings: [...stageWarnings, ...bare.warnings], raw: answer.content,
+        script: vd.script, doc: vd.doc, warnings: [...stageWarnings, ...bare.warnings], raw: answer.content,
         usage: combineUsage(usages), plan, dialogue, stages,
+        ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: dialogueRag || castRag } : {}),
         normalization: {
           pipeline: "staged", lineBreaks: lineBreakStats,
           direction: bare.normalization?.direction || null,
           names: bare.normalization?.names || { repaired: 0, dropped: 0 },
+          ...(vd.voiceDirection ? { voiceDirection: vd.voiceDirection } : {}),
         },
       };
     }

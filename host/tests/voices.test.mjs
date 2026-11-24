@@ -178,3 +178,33 @@ test("refAudioPaths counts as a reference and warns only when the provider ignor
                    defaultVoice: {} }, irodori);
   assert.ok(!irodori.warnings.some((w) => /refAudioPaths/.test(w.message)));
 });
+
+test("Irodori timbre-lock config defaults and per-voice KV/CFG tuning fields normalize cleanly", () => {
+  const cfg = loadConfig({ file: path.join(tmpDir(), "missing.yaml") });
+  assert.equal(cfg.tts.irodori.speakerKvScale, 1.15);
+  assert.equal(cfg.tts.irodori.speakerKvMinT, 0.9);
+  assert.equal(cfg.tts.irodori.speakerKvMaxLayers, 0);
+  assert.equal(cfg.tts.irodori.timbreLockMode, "normal");
+  assert.equal(cfg.tts.irodori.specialSceneCfgScaleCaption, 3.6);
+  assert.equal(cfg.llm.voiceDirection, true);
+
+  const list = issues();
+  const table = normalizeVoiceTable({
+    voices: [{
+      name: "东云绘名",
+      refAudioPath: "/refs/ena.wav",
+      speakerKvScale: 1.2,
+      speakerKvMinT: 0.85,
+      speakerKvMaxLayers: 16,
+      cfgScaleCaption: 3.2,
+      cfgScaleSpeaker: 5.2,
+    }],
+  }, "voices", list);
+  assert.deepEqual(list.errors, []);
+  assert.deepEqual(list.warnings, []);
+  assert.equal(table.voices[0].speakerKvScale, 1.2);
+  assert.equal(table.voices[0].speakerKvMinT, 0.85);
+  assert.equal(table.voices[0].speakerKvMaxLayers, 16);
+  assert.equal(table.voices[0].cfgScaleCaption, 3.2);
+  assert.equal(table.voices[0].cfgScaleSpeaker, 5.2);
+});

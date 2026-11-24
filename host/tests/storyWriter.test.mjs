@@ -5,7 +5,11 @@ import { parseScript } from "../../scripts/lib/story-author/script.js";
 import { generateScript, prepareScript } from "../ai/storyWriter.js";
 import { LLMError } from "../ai/llm.js";
 import { directionBudgetFor } from "../ai/official-targets.js";
-import { buildDialogueMessages, balanceLineBreaks, buildStoryboardMessages, enforceGroupShots, mergeStagedScript, normalizeDialogue, onStageProblems, sanitizeOminousExpressions, spreadPositions, countDialogueChars } from "../ai/staged.js";
+import {
+  applyVoiceDirection, buildDialogueMessages, balanceLineBreaks, buildStoryboardMessages, buildVoiceDirectionMessages,
+  enforceGroupShots, formatCanonGroundingBrief, mergeStagedScript, normalizeCastPlan, normalizeDialogue,
+  normalizeVoiceDirection, onStageProblems, sanitizeOminousExpressions, spreadPositions, countDialogueChars,
+} from "../ai/staged.js";
 import { quietLogger } from "./helpers.mjs";
 
 const CATALOG = {
@@ -243,13 +247,21 @@ const STORYBOARD_DOC = {
   ],
 };
 
-const stagedLlm = (storyboard, { cast = CAST_DOC, dialogue = DIALOGUE_DOC } = {}) => {
+const VOICE_DIRECTION_DOC = {
+  lines: [
+    { id: "v1", emotion: "开心", ttsCaption: "明るく穏やかに、少し弾んだ口調で話している。", ttsSpeed: 1.02, specialScene: false },
+    { id: "v2", emotion: "温柔", ttsCaption: "柔らかく落ち着いた口調で短く頷くように話している。", ttsSpeed: 0.96, specialScene: false },
+  ],
+};
+
+const stagedLlm = (storyboard, { cast = CAST_DOC, dialogue = DIALOGUE_DOC, voiceDirection = VOICE_DIRECTION_DOC } = {}) => {
   const calls = [];
   return {
     calls,
     available: true,
-    async json(messages) {
+    async json(messages, opts = {}) {
       calls.push(messages.map((m) => m.content).join("\n"));
+      if (opts.label === "voice-direction") return { content: JSON.stringify(voiceDirection) };
       if (calls.length === 1) return { content: JSON.stringify(cast) };
       if (calls.length === 2) return { content: JSON.stringify(dialogue) };
       return { content: JSON.stringify(storyboard) };
@@ -293,21 +305,27 @@ const expansionLlm = (dialogue, expansions) => {
   };
 };
 
-test("the staged pipeline writes cast, dialogue, then storyboard", async () => {
+test("the staged pipeline writes cast, dialogue, storyboard, then voiceDirection", async () => {
   const llm = stagedLlm(STORYBOARD_DOC);
   const out = await stagedRun(llm);
-  assert.equal(llm.calls.length, 3);
+  assert.equal(llm.calls.length, 4);
   assert.match(llm.calls[0], /选角/);
   assert.doesNotMatch(llm.calls[0], /PERSONA-TOMORI/);
   assert.match(llm.calls[1], /PERSONA-TOMORI/);
   assert.match(llm.calls[1], /PERSONA-SOYO/);
   assert.match(llm.calls[2], /l1/);
   assert.doesNotMatch(llm.calls[2], /PERSONA-TOMORI/, "the storyboard pass does not carry the long personas");
+  assert.match(llm.calls[3], /Voice Director|配音演出导演/);
+  assert.match(llm.calls[3], /exp_smile01/, "voiceDirection sees storyboard Live2D expressions");
   // the finished dialogue wins over anything the storyboard repeated
   assert.equal(out.doc.beats[1].text, "今天也一起练习吧。");
+  assert.equal(out.doc.beats[1].emotion, "开心");
+  assert.equal(out.doc.beats[1].ttsCaption, "明るく穏やかに、少し弾んだ口調で話している。");
+  assert.equal(out.doc.beats[1].ttsSpeed, 1.02);
   assert.equal(out.doc.beats[2].text, "嗯。");
   assert.equal(out.doc.beats[2].say, "b");
   assert.equal(out.doc.beats[2].motion, "mtn_idle01");
+  assert.equal(out.doc.beats[2].emotion, "温柔");
   assert.ok(!JSON.stringify(out.doc).includes("完全不同的台词"));
   assert.deepEqual(out.plan.cast.map((c) => c.id), ["a", "b"]);
   assert.equal(out.dialogue.lines.length, 3);
@@ -327,7 +345,7 @@ test("a truncated staged answer records the failed attempt usage before retrying
       return { content: JSON.stringify(STORYBOARD_DOC) };
     } };
   const out = await stagedRun(llm);
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
   const failed = out.stages.find((stage) => stage.stage === "storyboard" && stage.ok === false);
   assert.equal(failed.usage.completion_tokens, 7);
   assert.equal(failed.attempts, 1);
@@ -367,7 +385,7 @@ test("a truncated staged answer is retried once before failing", async () => {
       return { content: JSON.stringify(STORYBOARD_DOC) };
     } };
   const out = await stagedRun(llm);
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
   assert.ok(out.stages.some((stage) => stage.stage === "storyboard-retry"));
   assert.ok(out.warnings.includes("storyboard 回答被截断，已重试一次"));
 });
@@ -378,7 +396,7 @@ test("an expansion with more characters but not enough lines is rejected and ret
     JSON.stringify(dialogueWith(32, 16)),
   ]);
   const out = await stagedRunAtTwoMinutes(llm);
-  assert.equal(llm.calls.length, 5, "the rejected expansion triggers the second expansion");
+  assert.equal(llm.calls.length, 6, "the rejected expansion triggers the second expansion before storyboard + voiceDirection");
   assert.equal(out.dialogue.lines.length, 32);
   assert.ok(out.warnings.some((warning) => /仍不足/.test(warning)), "the rejected expansion is recorded");
 });
@@ -389,7 +407,7 @@ test("an unparseable first expansion still triggers the second attempt", async (
     JSON.stringify(dialogueWith(32, 16)),
   ]);
   const out = await stagedRunAtTwoMinutes(llm);
-  assert.equal(llm.calls.length, 5);
+  assert.equal(llm.calls.length, 6);
   assert.equal(out.dialogue.lines.length, 32);
   assert.ok(out.warnings.some((warning) => /仍不足|无法解析/.test(warning)));
 });
@@ -416,7 +434,7 @@ test("a successful expansion meeting both floors is used", async () => {
     JSON.stringify(dialogueWith(32, 16)),
   ]);
   const out = await stagedRunAtTwoMinutes(llm);
-  assert.equal(llm.calls.length, 4, "one expansion is enough");
+  assert.equal(llm.calls.length, 5, "one expansion is enough before storyboard + voiceDirection");
   assert.equal(out.dialogue.lines.length, 32);
   assert.equal(countDialogueChars(out.dialogue), 32 * 16);
 });
@@ -426,7 +444,7 @@ test("two failed expansions accept a 328-character scene above the fixed floor w
   short.lines[0].text = "台".repeat(13); // 36 * 9 + 4 = 328 official-pair-scene-sized chars
   const llm = expansionLlm(short, [JSON.stringify(short), JSON.stringify(short)]);
   const out = await stagedRunAtTwoMinutes(llm);
-  assert.equal(llm.calls.length, 5, "both expansions run before the fixed-floor acceptance");
+  assert.equal(llm.calls.length, 6, "both expansions run before the fixed-floor acceptance + voiceDirection");
   assert.equal(out.dialogue.lines.length, 36);
   assert.equal(countDialogueChars(out.dialogue), 328);
   assert.ok(out.warnings.some((warning) => warning?.code === "dialogueShort"),
@@ -466,7 +484,7 @@ test("a dialogue answer with no usable lines is retried once", async () => {
     },
   };
   const out = await stagedRun(llm);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 5);
   assert.match(calls[2], /上一轮的问题/);
   assert.equal(out.dialogue.lines.length, 3);
 });
@@ -815,7 +833,7 @@ test("a speaker the storyboard left off stage is sent back for a repair", async 
     llm, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" },
     config: { ...STAGED_CONFIG, llm: { ...STAGED_CONFIG.llm, repairRounds: 1 } }, logger: quietLogger(),
   });
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 5);
   assert.match(calls[3], /speakerOffStage/);
   assert.equal(out.doc.beats.filter((b) => b.say).length, 2);
 });
@@ -830,7 +848,7 @@ test("an unusable cast plan falls back to the site's own models", async () => {
   ] };
   const llm = stagedLlm(storyboard, { cast, dialogue });
   const out = await stagedRun(llm);
-  assert.equal(llm.calls.length, 3);
+  assert.equal(llm.calls.length, 4);
   assert.deepEqual(out.plan.cast.map((c) => c.id), ["tomori", "soyo"]);
   assert.equal(out.doc.beats.filter((b) => b.say).length, 2);
 });
@@ -1050,7 +1068,7 @@ test("a dialogue that is too short for the configured minutes is expanded", asyn
     llm, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" },
     config: { ...STAGED_CONFIG, story: { ...STAGED_CONFIG.story, targetMinutes: 3 } }, logger: quietLogger(),
   });
-  assert.equal(calls.length, 4, "one expansion call between dialogue and storyboard");
+  assert.equal(calls.length, 5, "one expansion call between dialogue and storyboard, then voiceDirection");
   assert.match(calls[2], /少于要求的 54 句/);
   assert.match(calls[2], /720 字/);
   assert.equal(out.dialogue.lines.length, 48);
@@ -1157,7 +1175,7 @@ test("a storyboard that can never pass falls back to bare lines instead of faili
     llm, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" },
     config: STAGED_CONFIG, logger: quietLogger(),
   });
-  assert.equal(calls.length, 3, "repairRounds is 0 so no repair call is made");
+  assert.equal(calls.length, 4, "repairRounds is 0 so no repair call is made (only voiceDirection runs after fallback)");
   const spoken = out.doc.beats.filter((b) => "say" in b || "narrate" in b);
   assert.equal(spoken.length, 3, "the dialogue is restored verbatim");
   assert.equal(spoken[0].text, "今天也一起练习吧。");
@@ -1553,4 +1571,308 @@ test("mergeStagedScript and single-pass sanitizeOminousExpressions replace exp_g
   assert.equal(mixedReplaced, 1);
   assert.equal(mixedDarkBeats[1].expression, "exp_grinning01");
   assert.equal(mixedDarkBeats[2].expression, "exp_smile01");
+});
+
+test("prepareScript normalizes TTS acting fields, strips identity words, clamps speed, and caps specialScene", () => {
+  const beats = [
+    { scene: "stage_a", location: "教室", camera: "middle", positions: { a: "left", b: "right" } },
+    ...Array.from({ length: 10 }, (_, i) => ({
+      say: i % 2 ? "b" : "a",
+      text: i === 9 ? "どうしてもダメなんだ……！！" : `第${i + 1}句台词。`,
+      emotion: i === 9 ? "伤心" : "温柔",
+      ttsCaption: i === 0
+        ? "若い女性の低い声で、少し照れながら優しく話している。"
+        : "今にも泣き出しそうな様子で震えながら話している。",
+      ttsSpeed: i === 9 ? 1.5 : 1.3,
+      specialScene: i >= 5, // 5/10 = 50%, must be capped to <= 15% (1 line)
+      ...(i === 0 ? { ttsText: "ちょっと照れるね。" } : {}),
+    })),
+  ];
+  const r = prepareScript({
+    doc: script({ beats }),
+    catalog: CATALOG, request: {}, config: CONFIG, logger: quietLogger(),
+  });
+  assert.deepEqual(r.errors, []);
+  const says = r.script.beats.filter((b) => b.kind === "say");
+  assert.equal(says.length, 10);
+  assert.equal(says[0].ttsText, "ちょっと照れるね。");
+  assert.doesNotMatch(says[0].ttsCaption, /若い女性|低い声/, "identity words are stripped from ttsCaption");
+  assert.match(says[0].ttsCaption, /照れながら|優しく/);
+  assert.equal(says[0].ttsSpeed, 1.08, "normal line speed is clamped to [0.92, 1.08]");
+  const specials = says.filter((b) => b.specialScene === true);
+  assert.equal(specials.length, 1, "specialScene is deterministically capped at <= 15% (1 of 10 lines)");
+  assert.equal(says[9].specialScene, true, "the climax exclamation line wins the specialScene budget");
+  assert.equal(says[9].ttsSpeed, 1.18, "specialScene speed is clamped to [0.85, 1.18]");
+  assert.equal(says[5].specialScene, false, "demoted specialScene line becomes normal");
+  assert.equal(says[5].ttsSpeed, 1.08, "demoted line speed is re-clamped to normal bounds");
+});
+
+test("voiceDirection prompt aligns with Live2D expressions, normalizer caps specialScene, and partial output falls back cleanly", () => {
+  const doc = script({
+    beats: [
+      { scene: "stage_a", location: "教室", camera: "middle", positions: { a: "left", b: "right" } },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        say: i % 2 ? "b" : "a",
+        text: i === 8 ? "……もう無理！！" : `台词${i + 1}`,
+        motion: "mtn_idle01",
+        expression: i === 8 ? "exp_sad01" : "exp_smile01",
+      })),
+    ],
+  });
+  const [sys, usr] = buildVoiceDirectionMessages({
+    plan: { ...CAST_DOC, tone: "切なく張り詰めた雰囲気" },
+    doc,
+    request: { prompt: "放学后" },
+    config: STAGED_CONFIG,
+  });
+  assert.match(sys.content, /Live2D expression/);
+  assert.match(sys.content, /若い女性/);
+  assert.match(usr.content, /切なく張り詰めた雰囲気/);
+  assert.match(usr.content, /exp_sad01/);
+  assert.match(usr.content, /scene=教室/);
+
+  const warnings = [];
+  const applied = applyVoiceDirection({
+    doc,
+    direction: {
+      lines: [
+        { id: "v1", emotion: "开心", ttsCaption: "少女の声で、明るく弾むように話している。", ttsSpeed: 1.25, specialScene: false },
+        { id: "v2", emotion: "温柔", ttsCaption: "穏やかに寄り添うように話す。", ttsSpeed: 0.80, specialScene: false },
+        { id: "v5", emotion: "担忧", ttsCaption: "不安げに息を詰めて話す。", ttsSpeed: 0.90, specialScene: true },
+        { id: "v9", emotion: "伤心", ttsCaption: "泣き叫ぶように震えながら訴える。", ttsSpeed: 1.30, specialScene: true, ttsText: "……っ" },
+      ],
+    },
+    warnings,
+  });
+  assert.equal(applied.applied, 4, "partial LLM output applies matched lines and leaves others untouched");
+  assert.equal(applied.specialScenes, 1, "10-line script caps specialScene to 1");
+  assert.equal(applied.demotedSpecialScenes, 1);
+  assert.ok(warnings.some((w) => w.code === "specialSceneBudget"));
+  assert.doesNotMatch(doc.beats[1].ttsCaption, /少女の声/);
+  assert.equal(doc.beats[1].ttsSpeed, 1.08);
+  assert.equal(doc.beats[2].ttsSpeed, 0.92);
+  assert.notEqual(doc.beats[5].specialScene, true);
+  assert.equal(doc.beats[5].ttsSpeed, 0.92, "demoted specialScene speed re-clamped to normal min 0.92");
+  assert.equal(doc.beats[9].specialScene, true);
+  assert.equal(doc.beats[9].ttsSpeed, 1.18);
+  assert.match(doc.beats[9].ttsText, /😭/, "non-verbal ……っ with crying caption maps to 😭 vocal cue");
+
+  // Graceful fallback on completely empty/invalid direction
+  const empty = normalizeVoiceDirection({ raw: null, doc });
+  assert.equal(empty.applied, 0);
+});
+
+test("staged pipeline runs Pass A/B adaptive RAG, grounds stages, attaches meta.rag, and runs surgical dialogue polish", async () => {
+  const ragCalls = [];
+  const fakeRetriever = {
+    async retrieve(req) {
+      ragCalls.push(req);
+      if (req.stage === "cast") {
+        return {
+          mode: "hybrid", model: "bge-m3", queries: [req.prompt],
+          candidateCount: 4, selectedCount: 1, totalChars: 48, charBudget: 1500, topScore: 0.72, latencyMs: 5,
+          sections: { canonPlot: [{ text: "[官方设定] 放学后的教室经常下雨。" }], dialogueVoice: [], worldviewLore: [] },
+          promptBlock: "## 官方剧情与设定参考（仅作事实、关系与口吻参考，严禁照抄原句或复述原剧情）\n### 相关官方剧情与事件参考\n[官方设定] 放学后的教室经常下雨。",
+        };
+      }
+      return {
+        mode: "hybrid", model: "bge-m3", queries: [req.prompt],
+        candidateCount: 6, selectedCount: 2, totalChars: 96, charBudget: 1800, topScore: 0.78, latencyMs: 8,
+        sections: {
+          canonPlot: [],
+          dialogueVoice: [{ text: "[雨天样本 | 灯, 爽世]\n灯: ……伞忘带了。\n爽世: 一起撑吧。" }],
+          worldviewLore: [{ text: "[教室设定] 窗边放着吉他盒。" }],
+        },
+        promptBlock: "## 官方剧情与设定参考（仅作事实、关系与口吻参考，严禁照抄原句或复述原剧情）\n### 角色口吻与互动对白样本\n[雨天样本 | 灯, 爽世]\n灯: ……伞忘带了。\n爽世: 一起撑吧。",
+      };
+    },
+  };
+
+  const castWithUnderstanding = {
+    ...CAST_DOC,
+    understanding: {
+      explicitRequests: ["放学后教室躲雨"],
+      implicitSubtext: "两人都想多留一会儿",
+      relationshipDynamic: "轻微拘谨但互相关心",
+      emotionalArc: "沉默试探 -> 轻微放松 -> 自然同行",
+      canonHooks: ["RiNG 排练后的雨天"],
+      avoidList: ["避免说教总结"],
+    },
+    pairwiseAddress: [{ from: "b", to: "a", zh: "小灯", ja: "燈ちゃん" }],
+    retrievalQueries: { plot: "放学后下雨教室", voice: "灯 爽世 日常对话", worldview: "教室吉他盒" },
+  };
+  const clicheDialogue = {
+    title: "雨",
+    lines: [
+      { say: "a", text: "（低头轻笑）其实我一直想说，谢谢你总是这么温柔。" },
+      { say: "b", text: "嗯。" },
+      { narrate: "窗外的雨声很轻。" },
+    ],
+  };
+
+  const calls = [];
+  const llm = {
+    available: true,
+    async json(messages, opts = {}) {
+      calls.push({ label: opts.label, temperature: opts.temperature, text: messages.map((m) => m.content).join("\n") });
+      if (opts.label === "cast") return { content: JSON.stringify(castWithUnderstanding) };
+      if (opts.label === "dialogue") return { content: JSON.stringify(clicheDialogue) };
+      if (opts.label === "dialogue-polish") {
+        return { content: JSON.stringify({ replacements: [{ id: "l1", text: "……雨还没停，谢谢你陪我等。" }] }) };
+      }
+      if (opts.label === "storyboard") return { content: JSON.stringify(STORYBOARD_DOC) };
+      return { content: JSON.stringify(VOICE_DIRECTION_DOC) };
+    },
+  };
+
+  const out = await generateScript({
+    llm, catalog: CATALOG, request: { prompt: "放学后在教室躲雨", language: "zh-Hans" },
+    config: STAGED_CONFIG, retriever: fakeRetriever, logger: quietLogger(),
+  });
+
+  assert.equal(ragCalls.length, 2, "Pass A (cast) and Pass B (dialogue) both ran");
+  assert.equal(ragCalls[0].stage, "cast");
+  assert.equal(ragCalls[1].stage, "dialogue");
+  assert.deepEqual(ragCalls[1].retrievalQueries, castWithUnderstanding.retrievalQueries);
+
+  const castCall = calls.find((c) => c.label === "cast");
+  const dialogueCall = calls.find((c) => c.label === "dialogue");
+  const polishCall = calls.find((c) => c.label === "dialogue-polish");
+  const storyboardCall = calls.find((c) => c.label === "storyboard");
+  const vdCall = calls.find((c) => c.label === "voice-direction");
+
+  assert.match(castCall.text, /放学后的教室经常下雨/, "Pass A RAG grounded cast stage");
+  assert.match(dialogueCall.text, /一起撑吧/, "Pass B RAG grounded dialogue stage");
+  assert.match(dialogueCall.text, /小灯/, "pairwiseAddress injected into dialogue stage");
+  assert.ok(polishCall, "surgical dialogue-polish triggered on cliche line");
+  assert.equal(polishCall.temperature, 0.35);
+  assert.match(storyboardCall.text, /窗边放着吉他盒/, "storyboard receives worldviewLore cues");
+  assert.doesNotMatch(storyboardCall.text, /一起撑吧/, "storyboard stays lean without raw dialogue exemplars");
+  assert.match(vdCall.text, /沉默试探 -> 轻微放松/, "voiceDirection receives emotionalArc");
+
+  assert.equal(out.doc.beats[1].text.replace(/\n/g, ""), "……雨还没停，谢谢你陪我等。", "polished line replaced cliche draft");
+  // The linter also reports prompt-coverage gaps (the ask 放学后教室躲雨 / the canon hook are only partly echoed),
+  // which a single-line surgical rewrite is not expected to clear; polish must still reduce the total.
+  assert.ok(out.normalization.dialogueLint.before >= 2);
+  assert.match(polishCall.text, /therapyCliche/, "the cliche line was the one queued for polish");
+  assert.ok(out.normalization.dialogueLint.after < out.normalization.dialogueLint.before);
+  assert.equal(out.normalization.dialogueLint.polished, true);
+  assert.equal(out.meta.rag.mode, "hybrid");
+  assert.equal(out.meta.rag.selectedCount, 2);
+});
+
+const UNDERSTANDING_DOC = {
+  explicitRequests: ["爱音把伞借给灯"],
+  implicitSubtext: "灯不想欠人情，嘴上推辞",
+  relationshipDynamic: "互相打趣又暗暗照顾",
+  emotionalArc: "轻快拌嘴到安静收尾",
+  turningPoint: "看见灯的谱子被雨打湿，爱音收起玩笑语气",
+  openingMotif: "便利店门口的塑料伞架",
+  closingCallback: "灯把伞收好，说明天在天台还",
+  characterGoals: [{ cast: "a", wants: "把伞塞给对方", hides: "担心被说多管闲事" }],
+  canonHooks: ["水濑女子学园天台"],
+  avoidList: ["避免说教总结"],
+};
+
+test("normalizeCastPlan parses turningPoint/motif/callback/characterGoals and stays backward compatible", () => {
+  const plan = normalizeCastPlan(
+    { ...CAST_DOC, understanding: UNDERSTANDING_DOC },
+    { catalog: CATALOG, request: { prompt: "雨天放学后便利店门口" }, config: STAGED_CONFIG },
+  );
+  assert.ok(plan?.understanding);
+  assert.equal(plan.understanding.turningPoint, UNDERSTANDING_DOC.turningPoint);
+  assert.equal(plan.understanding.openingMotif, UNDERSTANDING_DOC.openingMotif);
+  assert.equal(plan.understanding.closingCallback, UNDERSTANDING_DOC.closingCallback);
+  assert.deepEqual(plan.understanding.characterGoals, [
+    { cast: "a", wants: "把伞塞给对方", hides: "担心被说多管闲事" },
+  ]);
+
+  const legacy = normalizeCastPlan(CAST_DOC, { catalog: CATALOG, request: {}, config: STAGED_CONFIG });
+  assert.ok(legacy);
+  assert.equal(legacy.understanding, null, "plans without understanding still parse");
+});
+
+test("formatCanonGroundingBrief keeps user prompt, drama anchors, canon facts and voice samples in clean sections", () => {
+  const plan = normalizeCastPlan(
+    { ...CAST_DOC, understanding: UNDERSTANDING_DOC },
+    { catalog: CATALOG, request: {}, config: STAGED_CONFIG },
+  );
+  const firstLine = "这是第一行完整摘录，用来确认长摘录只按整行保留，绝不在句子中间被切断。";
+  const secondLine = "这是第二行完整摘录，预算不足时整行丢弃，而不是留下半句话。";
+  const ragContext = {
+    promptBlock: "legacy-prompt-block",
+    sections: {
+      canonPlot: [{ text: `${firstLine}\n${secondLine}` }],
+      worldviewLore: [],
+      dialogueVoice: [{ text: "灯：……伞忘带了。\n爽世：一起撑吧。" }],
+    },
+  };
+  const scene = "雨天放学后，爱音在便利店门口把伞塞给灯。";
+  const brief = formatCanonGroundingBrief({ request: { prompt: scene }, plan, ragContext, stage: "dialogue", maxChars: 40 });
+  assert.match(brief, /## 用户原始需求/);
+  assert.ok(brief.includes(scene));
+  assert.match(brief, /中段转折点/);
+  assert.match(brief, /便利店门口的塑料伞架/);
+  assert.match(brief, /### 相关官方剧情与事件参考/);
+  assert.ok(brief.includes(firstLine));
+  assert.ok(!brief.includes(secondLine), "over-budget excerpt is dropped whole, never split");
+  assert.ok(!brief.includes("legacy-prompt-block"), "sections take precedence over the legacy promptBlock");
+  for (const line of brief.split("\n")) {
+    if (!line.startsWith("这是第")) continue;
+    assert.ok([firstLine, secondLine].includes(line), `partial line leaked: ${line}`);
+  }
+
+  const full = formatCanonGroundingBrief({ request: { prompt: scene }, plan, ragContext, stage: "dialogue", maxChars: 4000 });
+  assert.match(full, /### 官方对白口吻样本/);
+  assert.match(full, /一起撑吧/);
+  assert.match(full, /严禁照抄原句/);
+});
+
+test("staged and single prompts carry the original request, motif anchors, Our Notes DNA and the anti-cliche guardrails", () => {
+  const plan = normalizeCastPlan(
+    { ...CAST_DOC, understanding: UNDERSTANDING_DOC },
+    { catalog: CATALOG, request: {}, config: STAGED_CONFIG },
+  );
+  const prompt = "雨天放学后，爱音在便利店门口把伞塞给灯";
+  const request = { prompt, language: "zh-Hans", targetMinutes: 2 };
+  const dialogue = { title: "雨", lines: [
+    { id: "l1", say: "a", text: "今天也……一起练习吧。" },
+    { id: "l2", say: "b", text: "嗯。" },
+  ] };
+
+  const dialogueMessages = buildDialogueMessages({ plan, catalog: CATALOG, request, config: STAGED_CONFIG });
+  const dialogueText = dialogueMessages[1].content;
+  assert.ok(dialogueText.includes(prompt), "user prompt must survive Stage 1 paraphrasing");
+  assert.match(dialogueText, /中段转折点/);
+  assert.match(dialogueText, /便利店门口的塑料伞架/);
+  assert.match(dialogueText, /角色化学反应/);
+  assert.match(dialogueText, /欲言又止/);
+  assert.doesNotMatch(dialogueText, /6 条以上/);
+  assert.match(dialogueText, /单行最多 22 个全角字符/);
+
+  const storyboardMessages = buildStoryboardMessages({ plan, dialogue, catalog: CATALOG, request, config: STAGED_CONFIG });
+  assert.match(storyboardMessages[1].content, /导演锚点/);
+  assert.match(storyboardMessages[1].content, /爱音把伞借给灯/);
+  assert.match(storyboardMessages[1].content, /对齐中段转折点/);
+
+  const doc = { beats: [{ scene: "stage_a", positions: { a: "left", b: "right" } }, { say: "a", text: "今天也……一起练习吧。" }, { say: "b", text: "嗯。" }] };
+  const voiceMessages = buildVoiceDirectionMessages({ plan, doc, request, config: STAGED_CONFIG });
+  assert.match(voiceMessages[1].content, /导演锚点/);
+  assert.match(voiceMessages[1].content, /声演规则/);
+  assert.match(voiceMessages[1].content, /爱音把伞借给灯/);
+
+  const singleMessages = buildStoryMessages({
+    catalog: CATALOG,
+    request,
+    config: CONFIG,
+    plan,
+    ragContext: { promptBlock: "### 角色口吻与互动对白样本\n灯: ……伞忘带了。" },
+  });
+  const singleText = singleMessages[1].content;
+  assert.match(singleText, /官方质感与反 AI 套话/);
+  assert.match(singleText, /导演锚点/);
+  assert.match(singleText, /便利店门口的塑料伞架/);
+  assert.match(singleText, /## 官方剧情与设定参考/);
+  assert.match(singleText, /严禁照抄原句或复述原事件/);
+  assert.ok(singleText.includes(prompt));
 });

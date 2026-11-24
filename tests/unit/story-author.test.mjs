@@ -1510,3 +1510,40 @@ test("adjacent fade out/in around a scene beat emit a single FadeOut -> Stage ->
   const s0LocIdx = s0Rows.findIndex((r) => r.cmd === "Location");
   assert.ok(s0InIdx >= 0 && s0InIdx < s0LocIdx, "scene 0 Location appears after explicit FadeIn");
 });
+
+test("say beat preserves optional TTS acting fields and compiles cleanly without warnings", () => {
+  const doc = script([
+    { scene: "garden", positions: { a: "left", b: "right" } },
+    {
+      say: "a", text: "……ごめんね。",
+      emotion: "伤心",
+      ttsText: "🥺 ……ごめんね。",
+      ttsCaption: "今にも泣き出しそうな様子で、小さく震える口調。",
+      ttsSpeed: 0.94,
+      specialScene: true,
+    },
+    { say: "b", text: "大丈夫だよ。", emotion: "温柔", ttsSpeed: 1.0, specialScene: false },
+  ]);
+  const parsed = parseScript(doc);
+  assert.deepEqual(parsed.errors, []);
+  const checked = checkScript(parsed.script, { ...SITE, models: Object.keys(MODELS) });
+  assert.deepEqual(checked.errors, []);
+  assert.deepEqual(checked.warnings, []);
+  assert.equal(parsed.script.beats[1].emotion, "伤心");
+  assert.equal(parsed.script.beats[1].ttsText, "🥺 ……ごめんね。");
+  assert.equal(parsed.script.beats[1].ttsCaption, "今にも泣き出しそうな様子で、小さく震える口調。");
+  assert.equal(parsed.script.beats[1].ttsSpeed, 0.94);
+  assert.equal(parsed.script.beats[1].specialScene, true);
+  assert.equal(parsed.script.beats[2].specialScene, false);
+
+  const out = compiled(doc);
+  assert.ok(out.episode.commands.some((r) => r.cmd === "Talk"));
+
+  // Out-of-range ttsSpeed and non-boolean specialScene are rejected by parseScript.
+  const bad = parseScript(script([
+    { scene: "garden", positions: { a: "left" } },
+    { say: "a", text: "Bad.", ttsSpeed: 9, specialScene: "yes" },
+  ]));
+  assert.ok(bad.errors.some((e) => e.path === "/beats/1/ttsSpeed"));
+  assert.ok(bad.errors.some((e) => e.path === "/beats/1/specialScene"));
+});
