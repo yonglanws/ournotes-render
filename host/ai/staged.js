@@ -728,6 +728,87 @@ export const buildDialogueRepairMessages = ({ plan, catalog, request, config, pr
   ];
 };
 
+export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config = {} }) => {
+  const flaggedSet = new Set(lintReport?.flaggedLineIds || []);
+  const lines = Array.isArray(dialogue?.lines) ? dialogue.lines : [];
+  const nameOf = new Map((plan?.cast || []).map((c) => [c.id, c.name]));
+
+  const includeIdx = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (flaggedSet.has(lines[i]?.id)) {
+      if (i > 0) includeIdx.add(i - 1);
+      includeIdx.add(i);
+      if (i + 1 < lines.length) includeIdx.add(i + 1);
+    }
+  }
+  const snippet = [...includeIdx].sort((a, b) => a - b).map((i) => {
+    const l = lines[i];
+    const mark = flaggedSet.has(l.id) ? "★需修改" : "上下文";
+    if (l.narrate) return `- ${l.id} [${mark} | narrate] ${l.narrate.replace(/\n/g, " ⏎ ")}`;
+    return `- ${l.id} [${mark} | ${nameOf.get(l.say) || l.say}] ${l.text.replace(/\n/g, " ⏎ ")}`;
+  }).join("\n");
+
+  const issueList = (lintReport?.issues || [])
+    .map((iss) => `- ${iss.lineId} [${iss.code}] ${iss.message}`)
+    .join("\n");
+
+  return [
+    {
+      role: "system",
+      content: [
+        "你是《BanG Dream! Our Notes》的台词润色编辑。",
+        "只对标有「★需修改」的台词做外科手术式改写，消除 AI 说教腔、括号动作泄露、总结式收尾或节奏单调；严禁增删句数、严禁改换说话人、严禁改动未标记的台词。",
+        "只输出一个 JSON 对象：{\"replacements\":[{\"id\":\"l5\",\"text\":\"改写后的台词\"}]}。",
+        config.llm?.systemPrompt || "",
+      ].filter(Boolean).join("\n"),
+    },
+    {
+      role: "user",
+      content: `## 场景与关系
+小事件：${plan?.event || ""}
+整体情绪：${plan?.tone || "温暖日常"}
+${formatUnderstandingBlock(plan)}
+## 检测到的问题
+${issueList}
+
+## 相关台词片段
+${snippet}
+
+请只改写标有「★需修改」的台词 id，保持原剧情、人设与句数不变。只输出 JSON 对象本身，不要 markdown 或解释。`,
+    },
+  ];
+};
+
+export const applyDialoguePolish = ({ dialogue, raw, allowedIds = null }) => {
+  if (!dialogue || !Array.isArray(dialogue.lines) || !isObj(raw)) return null;
+  const list = Array.isArray(raw.replacements) ? raw.replacements
+    : (Array.isArray(raw.lines) ? raw.lines : null);
+  if (!list || !list.length) return null;
+
+  const allowed = allowedIds ? new Set(allowedIds) : null;
+  const byId = new Map();
+  for (const item of list) {
+    if (!isObj(item)) continue;
+    const id = s(item.id || item.line);
+    const text = cleanText(item.text);
+    if (!id || !text) continue;
+    if (allowed && !allowed.has(id)) continue;
+    byId.set(id, text);
+  }
+  if (!byId.size) return null;
+
+  let changed = 0;
+  const nextLines = dialogue.lines.map((line) => {
+    if (!line.say || !byId.has(line.id)) return { ...line };
+    const replacement = byId.get(line.id);
+    if (replacement === line.text) return { ...line };
+    changed++;
+    return { ...line, text: replacement };
+  });
+  if (!changed) return null;
+  return { ...dialogue, lines: nextLines, _polishedCount: changed };
+};
+
 // ---------------------------------------------------------------------------
 // Pass 3: storyboard for a finished dialogue
 // ---------------------------------------------------------------------------

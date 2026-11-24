@@ -11,11 +11,13 @@ import { extractJson } from "./json.js";
 import { dialogueBudgetFor, FIXED_MIN_CHARS, FIXED_MIN_LINES } from "./official-targets.js";
 import { buildPlanMessages, buildQuickCastMessages, buildStoryMessages, MAX_PROMPT_MODELS } from "./prompt.js";
 import {
-  applyVoiceDirection, balanceLineBreaks, buildCastMessages, buildDialogueLengthPrompt, buildDialogueMessages,
-  buildDialogueRepairMessages, buildStoryboardMessages, buildStoryboardRepairMessages, buildVoiceDirectionMessages,
-  fallbackCastPlan, mergeStagedScript, modelIndex, normalizeCastPlan, normalizeDialogue, onStageProblems,
-  resolveModel, sanitizeOminousExpressions, spreadPositions, enforceGroupShots, countDialogueChars,
+  applyDialoguePolish, applyVoiceDirection, balanceLineBreaks, buildCastMessages, buildDialogueLengthPrompt,
+  buildDialogueMessages, buildDialoguePolishMessages, buildDialogueRepairMessages, buildStoryboardMessages,
+  buildStoryboardRepairMessages, buildVoiceDirectionMessages, fallbackCastPlan, mergeStagedScript, modelIndex,
+  normalizeCastPlan, normalizeDialogue, onStageProblems, resolveModel, sanitizeOminousExpressions, spreadPositions,
+  enforceGroupShots, countDialogueChars,
 } from "./staged.js";
+import { lintDialogue } from "./dialogueLinter.js";
 import { capSpecialScenes, clampIrodoriSpeed, sanitizeIrodoriCaption } from "../tts/irodoriControl.js";
 
 export class StoryWriterError extends Error {
@@ -561,13 +563,13 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
   const usages = [];
   const stages = [];
   const stageWarnings = [];
-  const ask = async (messages, label) => {
+  const ask = async (messages, label, opts = {}) => {
     if (signal?.aborted) throw signal.reason || new Error("aborted");
     const startedAt = Date.now();
     let usedLabel = label;
     let answer;
     try {
-      answer = await llm.json(messages, { signal, label });
+      answer = await llm.json(messages, { signal, label, ...opts });
     } catch (e) {
       if (signal?.aborted) throw signal.reason || e;
       if (!isTruncatedAnswer(e)) {
@@ -579,7 +581,7 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
       logger.warn?.(`${label}: answer truncated; retrying once`);
       usedLabel = `${label}-retry`;
       try {
-        answer = await llm.json(messages, { signal, label: usedLabel });
+        answer = await llm.json(messages, { signal, label: usedLabel, ...opts });
       } catch (retryError) {
         if (signal?.aborted) throw signal.reason || retryError;
         recordFailure(usedLabel, retryError, 2);
@@ -783,6 +785,40 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
       }
     }
   }
+  // ---- 台词防说教/防套话检查与条件性单轮外科润色 ------------------------------------------------------------
+  const lintBefore = lintDialogue(dialogue, { plan });
+  const dialogueLintStats = { before: lintBefore.issueCount, after: lintBefore.issueCount, polished: false };
+  if (lintBefore.shouldPolish && config.llm?.polishDialogue !== false) {
+    onProgress("dialogue", 0.44, "AI 润色台词");
+    try {
+      const polishAnswer = await ask(
+        buildDialoguePolishMessages({ plan, dialogue, lintReport: lintBefore, config }),
+        "dialogue-polish",
+        { temperature: 0.35 },
+      );
+      const polished = applyDialoguePolish({
+        dialogue,
+        raw: extractJson(polishAnswer.content),
+        allowedIds: lintBefore.flaggedLineIds,
+      });
+      if (polished && polished.lines.length === dialogue.lines.length) {
+        const charsOk = !enforceDialogueLength || countDialogueChars(polished) >= Math.min(minDialogueChars, countDialogueChars(dialogue));
+        const lintAfter = lintDialogue(polished, { plan });
+        if (charsOk && lintAfter.issueCount < lintBefore.issueCount) {
+          dialogue = polished;
+          dialogueLintStats.after = lintAfter.issueCount;
+          dialogueLintStats.polished = true;
+          logger.info?.(`dialogue-polish accepted: issues ${lintBefore.issueCount} -> ${lintAfter.issueCount}`);
+        } else {
+          logger.info?.(`dialogue-polish discarded (issues ${lintBefore.issueCount} -> ${lintAfter.issueCount}, charsOk=${charsOk})`);
+        }
+      }
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      logger.warn?.(`dialogue-polish failed (${e.message}); keeping original dialogue`);
+    }
+  }
+
   const breakBalance = balanceLineBreaks(dialogue);
   const lineBreakStats = {
     total: breakBalance.total, rawTwoLine: breakBalance.rawTwoLine, removed: breakBalance.removed,
@@ -874,6 +910,7 @@ const generateStaged = async ({ llm, catalog, request, config, logger, signal, r
             ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: dialogueRag || castRag } : {}),
             normalization: {
               pipeline: "staged", lineBreaks: lineBreakStats,
+              dialogueLint: dialogueLintStats,
               direction: merged.normalization?.direction || null,
               names: merged.normalization?.names || { repaired: 0, dropped: 0 },
               ...(vd.voiceDirection ? { voiceDirection: vd.voiceDirection } : {}),
