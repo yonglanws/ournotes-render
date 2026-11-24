@@ -1768,6 +1768,31 @@ export const mergeStagedScript = ({ plan, dialogue, storyboard, catalog, request
       message: `表演行 ${beforeRows} 条，超过官方目标 ${budget.motionMin}~${budget.motionMax}；` +
         `已摘掉 ${removedUnits} 个表演单元（现在 ${totalRows} 条，${staticLines} 句静止）` });
   }
+  // Official samples name an expression on every Motion row. The storyboard pass often writes a motion without one,
+  // so inherit the character's last shown expression (including entry positions) and fall back to the model default.
+  // Only lines that already carry a motion are filled: an expression-only line stays a standalone expression. This runs
+  // after every prune, so a filled expression never changes the performance or standalone-expression budgets.
+  const lastExpression = new Map();
+  const defaultExpressionFor = (castId) =>
+    actionModels.get(castModelId.get(castId) || castId)?.defaultExpression || "exp_idle01";
+  const fillMotionExpression = (target, castId) => {
+    if (!isObj(target) || !castId) return;
+    if (!target.expression) {
+      if (!target.motion) return;
+      target.expression = lastExpression.get(castId) || defaultExpressionFor(castId);
+    }
+    lastExpression.set(castId, target.expression);
+  };
+  for (const beat of merged) {
+    if (!isObj(beat)) continue;
+    if (isObj(beat.positions)) {
+      for (const [castId, position] of Object.entries(beat.positions))
+        if (isObj(position) && position.expression) lastExpression.set(castId, position.expression);
+    }
+    fillMotionExpression(beat, beat.say || beat.action);
+    for (const action of Array.isArray(beat.actions) ? beat.actions : [])
+      fillMotionExpression(action, action?.cast || beat.say);
+  }
   const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
   if (!merged.length || !("scene" in merged[0])) merged.unshift(defaultScene({ plan, catalog, maxOnStage }));
   spreadPositions(merged, maxOnStage, warnings);

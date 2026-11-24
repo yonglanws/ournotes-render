@@ -695,10 +695,42 @@ test("one invented action name is repaired or dropped instead of failing the sto
   const merged = mergeStagedScript({ plan: PLAN2, dialogue, storyboard, catalog: CATALOG, request: {}, config: STAGED_CONFIG });
   const first = merged.doc.beats.find((b) => b.text === "第一句。");
   assert.equal(first.motion, "mtn_smile01", "the close motion name is repaired");
-  assert.equal("expression" in first, false, "an unfixable expression is dropped, not the line");
+  assert.equal(first.expression, "exp_idle01", "the dropped expression is refilled from the model default");
   assert.equal(first.actions[0].expression, "exp_smile01", "the close listener expression is repaired");
   assert.ok(merged.warnings.some((w) => w.code === "unknownMotion"));
   assert.ok(merged.warnings.some((w) => w.code === "unknownExpression"));
+  assert.deepEqual(parseScript(merged.doc).errors, []);
+});
+
+test("a motion without an expression inherits the character's previous expression or the model default", () => {
+  const dialogue = { lines: [
+    { id: "l1", say: "a", text: "第一句。" },
+    { id: "l2", say: "a", text: "第二句。" },
+    { id: "l3", say: "b", text: "第三句。" },
+    { id: "l4", say: "b", text: "第四句。" },
+    { id: "l5", say: "a", text: "第五句。" },
+  ] };
+  const storyboard = { beats: [
+    { scene: "stage_a", camera: "middle",
+      positions: { a: { at: "left", expression: "exp_smile01" }, b: "right" } },
+    { line: "l1", motion: "mtn_nod01" },
+    { line: "l2", motion: "mtn_smile01" },
+    { line: "l3", motion: "mtn_smile01",
+      actions: [{ at: 0, cast: "a", motion: "mtn_nod01" }] },
+    { line: "l4", motion: "mtn_idle01" },
+    { line: "l5", expression: "exp_smile01" },
+  ] };
+  const merged = mergeStagedScript({ plan: PLAN2, dialogue, storyboard, catalog: CATALOG, request: {},
+                                     config: STAGED_CONFIG });
+  const says = merged.doc.beats.filter((b) => "say" in b);
+  assert.equal(says[0].expression, "exp_smile01", "the entry position expression is inherited");
+  assert.equal(says[1].expression, "exp_smile01", "the same character's previous expression is inherited");
+  assert.equal(says[2].expression, "exp_idle01", "a character with no earlier expression uses the model default");
+  assert.equal(says[2].actions[0].expression, "exp_smile01",
+    "a listener action inherits its own cast's previous expression");
+  assert.equal(says[3].expression, "exp_idle01", "the filled default becomes the next previous expression");
+  assert.equal(says[4].motion, undefined, "an expression-only line is not given a motion");
+  assert.equal(says[4].expression, "exp_smile01", "the standalone expression is kept");
   assert.deepEqual(parseScript(merged.doc).errors, []);
 });
 
