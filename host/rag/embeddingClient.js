@@ -1,8 +1,15 @@
-// Configurable OpenAI-compatible `/embeddings` client (defaults to `bge-m3`).
+// Configurable OpenAI-compatible `/embeddings` client (defaults to `qwen3-embedding-8b`).
 // Inherits `llm.baseUrl` and `llm.apiKeyEnv` when `llm.rag.baseUrl` / `llm.rag.apiKeyEnv` are empty.
-// Includes L2 normalization, batching, transient-error retry, and an in-memory LRU query cache.
+// Auto-applies the BanG Dream! Our Notes query instruct prefix for Qwen3-Embedding models on queries only
+// (documents are always embedded raw). Includes L2 normalization, batching, retry, and an LRU query cache.
 import { assertServiceHttpUrl } from "../net/urlGuard.js";
 import { l2Normalize } from "./vectorIndex.js";
+
+export const OURNOTES_EMBED_QUERY_INSTRUCT =
+  "Given a BanG Dream! Our Notes story writing prompt or scene query, retrieve relevant official " +
+  "BanG Dream! Our Notes story scenes, character dialogues, and band/worldview details";
+
+export const isQwen3EmbeddingModel = (model) => /qwen3.*embed/i.test(String(model || ""));
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) return reject(signal.reason || new Error("aborted"));
@@ -29,11 +36,13 @@ export class EmbeddingClient {
       assertServiceHttpUrl(this.base, { allowPrivate, what: "llm.rag.baseUrl" });
     }
     this.apiKey = String(apiKey || "");
-    this.model = String(this.config.model || "bge-m3").trim() || "bge-m3";
+    this.model = String(this.config.model || "qwen3-embedding-8b").trim() || "qwen3-embedding-8b";
     const dims = Number(this.config.dimensions || 0);
     this.dimensions = Number.isInteger(dims) && dims > 0 ? dims : 0;
-    // bge-m3 does NOT use an Instruct prefix; keep empty unless explicitly configured (e.g. Qwen3-Embedding).
-    this.queryInstruct = String(this.config.queryInstruct || "").trim();
+    const explicitInstruct = String(this.config.queryInstruct ?? "").trim();
+    // Auto-select Ournotes domain instruct for Qwen3-Embedding models when queryInstruct is unset;
+    // non-Qwen3 models (such as bge-m3) keep queryInstruct empty unless explicitly configured.
+    this.queryInstruct = explicitInstruct || (isQwen3EmbeddingModel(this.model) ? OURNOTES_EMBED_QUERY_INSTRUCT : "");
     this.timeoutMs = Math.max(1000, Number(this.config.timeoutMs || 30000));
     this.batchSize = Math.max(1, Math.min(256, Math.round(Number(this.config.batchSize || 32))));
     this.retries = Math.max(0, Math.min(3, Math.round(Number(this.config.retries ?? 1))));
@@ -48,7 +57,7 @@ export class EmbeddingClient {
 
   formatInput(text, { isQuery = false } = {}) {
     const clean = String(text ?? "").trim();
-    if (isQuery && this.queryInstruct && clean) {
+    if (isQuery && this.queryInstruct && clean && !/^Instruct:/i.test(clean)) {
       return `Instruct: ${this.queryInstruct}\nQuery: ${clean}`;
     }
     return clean;

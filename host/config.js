@@ -31,7 +31,7 @@ const DEFAULTS = {
            enabled: true,
            baseUrl: "",
            apiKeyEnv: "",
-           model: "bge-m3",
+           model: "qwen3-embedding-8b",
            dimensions: 0,
            queryInstruct: "",
            timeoutMs: 30000,
@@ -42,6 +42,17 @@ const DEFAULTS = {
            localDirs: [],
            includePersonas: true,
            language: "zh-Hans",
+           rerank: {
+             enabled: true,
+             model: "qwen3-reranker-8b",
+             baseUrl: "",
+             apiKeyEnv: "",
+             endpointPath: "/rerank",
+             candidatePool: 32,
+             topN: 32,
+             timeoutMs: 30000,
+             instruction: "",
+           },
            adaptive: {
              minScore: 0.42,
              highScore: 0.62,
@@ -53,6 +64,7 @@ const DEFAULTS = {
              maxCharBudget: 4800,
              maxPerStory: 2,
              mergeAdjacentGap: 4,
+             expandAdjacentContext: true,
            },
          } },
   tts: {
@@ -232,6 +244,15 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
     }
     checkArray(llmDisk.rag, "localDirs", "llm.rag.localDirs", { errors });
     checkObject(llmDisk.rag, "adaptive", "llm.rag.adaptive", { errors });
+    checkObject(llmDisk.rag, "rerank", "llm.rag.rerank", { errors });
+    if (isObj(llmDisk.rag.rerank)) {
+      for (const key of ["model", "baseUrl", "apiKeyEnv", "endpointPath", "instruction"]) {
+        if (llmDisk.rag.rerank[key] !== undefined && typeof llmDisk.rag.rerank[key] !== "string") {
+          errors.push({ path: `llm.rag.rerank.${key}`, message: "expected a string" });
+          delete llmDisk.rag.rerank[key];
+        }
+      }
+    }
   }
   checkArray(ttsDisk, "voices", "tts.voices", { errors });
   checkArray(disk.story || {}, "personaDirs", "story.personaDirs", { errors });
@@ -299,6 +320,13 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   set(cfg.llm.rag, "apiKeyEnv", env("OURNOTES_RAG_API_KEY_ENV"));
   set(cfg.llm.rag, "model", env("OURNOTES_RAG_MODEL"));
   set(cfg.llm.rag, "cacheDir", env("OURNOTES_RAG_CACHE_DIR"));
+  if (env("OURNOTES_RAG_RERANK_ENABLED") !== undefined) {
+    cfg.llm.rag.rerank.enabled = !/^(0|false|no|off)$/i.test(String(env("OURNOTES_RAG_RERANK_ENABLED")).trim());
+  }
+  set(cfg.llm.rag.rerank, "model", env("OURNOTES_RAG_RERANK_MODEL"));
+  set(cfg.llm.rag.rerank, "baseUrl", env("OURNOTES_RAG_RERANK_BASE_URL"));
+  set(cfg.llm.rag.rerank, "apiKeyEnv", env("OURNOTES_RAG_RERANK_API_KEY_ENV"));
+  set(cfg.llm.rag.rerank, "endpointPath", env("OURNOTES_RAG_RERANK_ENDPOINT_PATH"));
   set(cfg.tts, "provider", env("OURNOTES_TTS_PROVIDER"));
   set(cfg.tts, "baseUrl", env("OURNOTES_TTS_BASE_URL"));
   set(cfg.tts.irodori, "model", env("OURNOTES_IRODORI_MODEL"));
@@ -400,7 +428,7 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   rag.enabled = rag.enabled !== false;
   rag.baseUrl = String(rag.baseUrl ?? "").trim();
   rag.apiKeyEnv = String(rag.apiKeyEnv ?? "").trim();
-  rag.model = String(rag.model ?? "").trim() || "bge-m3";
+  rag.model = String(rag.model ?? "").trim() || "qwen3-embedding-8b";
   rag.dimensions = Math.max(0, Math.min(8192, Math.round(num(rag.dimensions, 0))));
   rag.queryInstruct = String(rag.queryInstruct ?? "").trim();
   rag.timeoutMs = Math.max(1000, Math.min(300000, Math.round(num(rag.timeoutMs, 30000))));
@@ -413,6 +441,17 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   rag.localDirs = Array.isArray(rag.localDirs)
     ? rag.localDirs.map((p) => String(p || "").trim()).filter(Boolean).map((p) => path.resolve(ROOT, p))
     : [];
+  rag.rerank = isObj(rag.rerank) ? rag.rerank : { ...DEFAULTS.llm.rag.rerank };
+  const rr = rag.rerank;
+  rr.enabled = rr.enabled !== false;
+  rr.model = String(rr.model ?? "").trim() || "qwen3-reranker-8b";
+  rr.baseUrl = String(rr.baseUrl ?? "").trim();
+  rr.apiKeyEnv = String(rr.apiKeyEnv ?? "").trim();
+  rr.endpointPath = String(rr.endpointPath ?? "").trim() || "/rerank";
+  rr.candidatePool = Math.max(4, Math.min(128, Math.round(num(rr.candidatePool, 32))));
+  rr.topN = Math.max(1, Math.min(rr.candidatePool, Math.round(num(rr.topN, rr.candidatePool))));
+  rr.timeoutMs = Math.max(1000, Math.min(300000, Math.round(num(rr.timeoutMs, 30000))));
+  rr.instruction = String(rr.instruction ?? "").trim();
   rag.adaptive = isObj(rag.adaptive) ? rag.adaptive : { ...DEFAULTS.llm.rag.adaptive };
   const ad = rag.adaptive;
   ad.minScore = Math.max(0, Math.min(1, num(ad.minScore, 0.42)));
@@ -425,6 +464,7 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   ad.maxCharBudget = Math.max(ad.softCharBudget, Math.min(40000, Math.round(num(ad.maxCharBudget, 4800))));
   ad.maxPerStory = Math.max(1, Math.min(16, Math.round(num(ad.maxPerStory, 2))));
   ad.mergeAdjacentGap = Math.max(0, Math.min(20, Math.round(num(ad.mergeAdjacentGap, 4))));
+  ad.expandAdjacentContext = ad.expandAdjacentContext !== false;
   const effort = String(cfg.llm.reasoningEffort || "").trim().toLowerCase();
   if (effort && !["minimal", "low", "medium", "high"].includes(effort)) {
     warnings.push({ path: "llm.reasoningEffort",
@@ -543,13 +583,18 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   if (cfg.llm.rag?.enabled && cfg.llm.rag.baseUrl) {
     serviceUrlIssue(cfg.llm.rag.baseUrl, "llm.rag.baseUrl", allowPrivate, { errors });
   }
+  if (cfg.llm.rag?.enabled && cfg.llm.rag.rerank?.enabled && cfg.llm.rag.rerank.baseUrl) {
+    serviceUrlIssue(cfg.llm.rag.rerank.baseUrl, "llm.rag.rerank.baseUrl", allowPrivate, { errors });
+  }
   if (cfg.tts.enabled) serviceUrlIssue(cfg.tts.baseUrl, "tts.baseUrl", allowPrivate, { errors });
 
   // secrets: environment only
   const llmApiKey = cfg.llm.apiKeyEnv ? env(cfg.llm.apiKeyEnv) || "" : "";
+  const ragApiKey = cfg.llm.rag?.apiKeyEnv ? env(cfg.llm.rag.apiKeyEnv) || "" : llmApiKey;
   cfg.secrets = {
     llmApiKey,
-    ragApiKey: cfg.llm.rag?.apiKeyEnv ? env(cfg.llm.rag.apiKeyEnv) || "" : llmApiKey,
+    ragApiKey,
+    ragRerankApiKey: cfg.llm.rag?.rerank?.apiKeyEnv ? env(cfg.llm.rag.rerank.apiKeyEnv) || "" : ragApiKey,
     ttsApiKey: cfg.tts.apiKeyEnv ? env(cfg.tts.apiKeyEnv) || "" : "",
     apiKey: cfg.security.apiKeyEnv ? env(cfg.security.apiKeyEnv) || "" : "",
   };
