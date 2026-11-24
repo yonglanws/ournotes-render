@@ -610,18 +610,14 @@ const storyboardExample = ({ plan, dialogue, catalog }) => {
   const firstSpeaker = dialogue.lines.find((l) => l.say)?.say;
   if (!firstSpeaker) return null;
   const listener = plan.cast.find((c) => c.id !== firstSpeaker);
-  // Only the first two speakers appear: the opening may put both on stage at once (left / right), and an actor
-  // who speaks later may enter at right; either way the two of them do not overlap.
+  // Only the first two speakers appear: the snippet opens with one person at left and the second enters at right,
+  // so the two of them do not overlap.
   const lines = dialogue.lines
     .filter((l) => l.say && (l.say === firstSpeaker || l.say === listener?.id))
     .slice(0, 3);
   if (!lines.length) return null;
   const stage = plan.setting?.stage || catalog.stages[0]?.id || "stage_id";
   const root = { scene: stage, camera: "middle", focus: "left", positions: { [firstSpeaker]: "left" } };
-  if (listener && lines.some((l) => l.say === listener.id)) {
-    root.positions[listener.id] = "right";
-    root.focus = 5;
-  }
   if (plan.setting?.location) root.location = plan.setting.location;
   if (plan.setting?.music) root.music = plan.setting.music;
   const beats = [root];
@@ -763,7 +759,7 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
 {
   "beats": [
     { "scene": "舞台 id", "location": "地点", "music": "可选 BGM", "camera": "middle", "focus": 5,
-      "positions": { "${plan.cast[0]?.id || "a"}": "left", "${plan.cast[1]?.id || "b"}": "right" } },
+      "positions": { "${plan.cast[0]?.id || "a"}": "left" } },
     { "line": "l1", "motion": "动作名", "expression": "表情名", "focus": "left", "camera": "middle" },
     { "line": "l2", "lookAt": "${plan.cast[0]?.id || "a"}", "focus": "${plan.cast[0]?.id || "a"}", "camera": "close",
       "zoom": 1.06, "zoomDuration": 4,

@@ -273,8 +273,8 @@ export const stagingRules = (maxOnStage = 3, budget = null) => {
   return [
     `一场戏只写一个很小的具体事件（拍照、找东西、等人、收拾器材、分零食、试新曲……），${limit === 2 ? "2 人一组" : "2~3 人一组"}（需要时让其他成员分批进出，同台最多 ${limit} 人）；不要世界观解说、比赛结果或生离死别。`,
     limit === 2
-      ? "同一场最多 2 人同台；开场可以 1 人或 2 人同场，需要时才在 2~4 句后让第二人进场（用 positions）；第 3 人必须等一人退场后再进场；换组时已有人保持原位，只让 1 人进出。"
-      : "同一场最多 3 人同台；开场可以 1 人或 2 人同场，需要时才在 2~4 句后让第二人进场（用 positions）；换组时已有人保持原位，只让 1 人进出。",
+      ? "同一场最多 2 人同台；默认 1 人开场，只有剧情需要时才让 2 人从第一拍同场（官方短场约十分之一），否则第二人 2~4 句后进场（用 positions）；第 3 人必须等一人退场后再进场；换组时已有人保持原位，只让 1 人进出。"
+      : "同一场最多 3 人同台；默认 1 人开场，只有剧情需要时才让 2 人从第一拍同场（官方短场约十分之一），否则第二人 2~4 句后进场（用 positions）；换组时已有人保持原位，只让 1 人进出。",
     limit === 3
       ? "两人同台用 left / right（间隔自然，不要用 far-left / far-right）；三人同台用 far-left / center / far-right（camera near，focus 5，track 0），默认 near 1.2× 群像（可用 positions 的 dz: 0.6~1.5 做景深错位）；近景只允许 close/very-close 的单人特写（focus 指向一个人），不用 far（1.8× 会切掉两侧角色），也不写群像推近。不要用 center+right 或 center+left，两个角色会叠在一起。"
       : "两人同台用 left / right（间隔自然，不要用 far-left / far-right）；不要用 center+right 或 center+left，两个角色会叠在一起。",
@@ -411,8 +411,8 @@ export const buildStoryMessages = ({ catalog, request, config, plan = null }) =>
 
   const cast = { a: { model: a.id, name: a.name }, b: { model: b.id, name: b.name } };
   const beats = [
-    // the pair can open together; here a sits at left and b listens at right from the first beat
-    { scene: stage0, location: "地点", focus: 5, camera: "middle", positions: { a: "left", b: "right" } },
+    // default: one person opens; the second enters a few lines later at right
+    { scene: stage0, location: "地点", focus: "left", camera: "middle", positions: { a: "left" } },
     { say: "a", text: "今天也……顺利练完了呢。",
       ...(aMotion ? { motion: aMotion } : {}), ...(aExp ? { expression: aExp } : {}) },
     { say: "a", text: "……嗯。" },
@@ -467,7 +467,7 @@ ${chatNote}${historyBlock}
 ${planNotes}
 ## 官方节奏（30 部官方样本：8 部本地章节 + 22 部双人友情戏）
 - 台词：整条台词常见 1~${OFFICIAL_TARGETS.lineCharsP90} 字（均值 ${fixed(OFFICIAL_TARGETS.lineCharsMean, 1)} 字、中位 ${OFFICIAL_TARGETS.lineCharsMedian}、p90 ${OFFICIAL_TARGETS.lineCharsP90}）；显式换行片段常见 7~17 字、均值 ${fixed(OFFICIAL_TARGETS.segmentCharsMean, 1)} 字；约 ${pct(OFFICIAL_TARGETS.twoLineShare)}% 两行，三行以上不足 1%；2~6 字短反应约 ${pct(OFFICIAL_TARGETS.shortShare)}%；省略号约 ${pct(OFFICIAL_TARGETS.ellipsisShare)}%、问号约 ${pct(OFFICIAL_TARGETS.questionShare)}%、叹号约 ${pct(OFFICIAL_TARGETS.exclaimShare)}%。
-- 话轮：约 ${pct(OFFICIAL_TARGETS.soloRunShare)}% 的连续说话人段只有一句，均值约 ${fixed(OFFICIAL_TARGETS.speakerRunMean, 1)} 句；官方单集约 ${OFFICIAL_TARGETS.textLinesPerEpisodeMin}~${OFFICIAL_TARGETS.textLinesPerEpisodeMax} 条有文本台词（均值约 ${fixed(OFFICIAL_TARGETS.textLinesPerEpisodeMean, 1)}，时长约 1~2.5 分钟），本场按 ${OFFICIAL_TARGETS.linesPerMinute} 条/分钟换算成上面的目标范围。开场可以 1 人或 2 人同场，需要时才在 2~4 句后让第二人进场；不要机械一人一句，也不要每次都写长段。
+- 话轮：约 ${pct(OFFICIAL_TARGETS.soloRunShare)}% 的连续说话人段只有一句，均值约 ${fixed(OFFICIAL_TARGETS.speakerRunMean, 1)} 句；官方单集约 ${OFFICIAL_TARGETS.textLinesPerEpisodeMin}~${OFFICIAL_TARGETS.textLinesPerEpisodeMax} 条有文本台词（均值约 ${fixed(OFFICIAL_TARGETS.textLinesPerEpisodeMean, 1)}，时长约 1~2.5 分钟），本场按 ${OFFICIAL_TARGETS.linesPerMinute} 条/分钟换算成上面的目标范围。默认 1 人开场，只有剧情需要时才让 2 人从第一拍同场；否则第二人 2~4 句后进场；不要机械一人一句，也不要每次都写长段。
 - 镜头：Focus 约 ${fixed(OFFICIAL_TARGETS.focusPerTalkRow, 2)}/句（按 Talk 行计；按有文本行约 ${fixed(OFFICIAL_TARGETS.focusPerTextLine, 2)}）；距离 2/3/4 分别约 ${pct(OFFICIAL_TARGETS.distance2Share)}%/${pct(OFFICIAL_TARGETS.distance3Share)}%/${pct(OFFICIAL_TARGETS.distance4Share)}%；近景段长 0~2 句（空镜按 1 段；末尾空白 Talk 会缩短段长）约占 ${pct1(OFFICIAL_TARGETS.closeRunOneOrTwoShare)}%，每 3~4 句换一次构图。
 - ${officialDenominatorNote()}
 - 运镜：官方常用 Focus、Track、Zoom、Pedestal、PanV2、DoF；Zoom 每集约 ${perEpisode(OFFICIAL_TARGETS.zoomPerTextLine)} 次、Pedestal 约 ${perEpisode(OFFICIAL_TARGETS.pedestalPerTextLine)} 次、PanV2 约 ${perEpisode(OFFICIAL_TARGETS.panV2PerTextLine)} 次、DoF 约 ${perEpisode(OFFICIAL_TARGETS.dofPerTextLine)} 次；Se 每集约 ${perEpisode(OFFICIAL_TARGETS.sePerTextLine)} 条、Bgm 每集约 ${fixed(OFFICIAL_TARGETS.bgmPerEpisode, 1)} 条。AI 每场默认 ${direction.zoomMin}~${direction.zoomMax} 次 Zoom、0~${direction.track} 次 Track，Pedestal ${budgetCount(0, direction.pedestal)} 次、PanV2 ${budgetCount(0, direction.panV2)} 次（仅在动作蹲起、多句倾诉漂移或换组时触发，静态双人对话可为 0）、DoF ${budgetCount(0, direction.dof)} 次（官方实测频率），Se 约 ${direction.se} 条/场。
@@ -482,7 +482,7 @@ ${planNotes}
 ${JSON.stringify(example, null, 2)}
 
 ## beat 规则
-- 第一个 beat 必须是 scene。scene beat：{"scene": 舞台 id, "location": 地点文字, "camera": "full|near|middle|far|close|very-close|macro" 或 {"distance","focus","track"}, "focus": 可选, "track": 可选, "music": 可选, "transition": "fade|dissolve", "transitionDuration": 可选, "fadeRule": "0001..0005", "fadeColor": "#000000|#FFFFFF", "positions": {角色: 位置或 {"at","dx","dy","dz","motion","expression"}}, "id": 可选}。scene 的 positions 最多放 2 人（1 人开场或双人同场都可以），其余角色 2~4 句后再进场。
+- 第一个 beat 必须是 scene。scene beat：{"scene": 舞台 id, "location": 地点文字, "camera": "full|near|middle|far|close|very-close|macro" 或 {"distance","focus","track"}, "focus": 可选, "track": 可选, "music": 可选, "transition": "fade|dissolve", "transitionDuration": 可选, "fadeRule": "0001..0005", "fadeColor": "#000000|#FFFFFF", "positions": {角色: 位置或 {"at","dx","dy","dz","motion","expression"}}, "id": 可选}。scene 的 positions 默认放 1 人，只有剧情需要双人同场时才放 2 人；其余角色 2~4 句后再进场。
 - positions beat：{"positions": {角色: 位置或 {"at","dx","dy","dz"}}, "camera": 可选, "focus": 可选, "track": 可选, "moveDuration": 可选}。位置只能是 far-left, left, center, right, far-right；两个角色不能占同一位置。省略的角色退场，新角色进场。**两人同台用 left / right**（不要用 far-left / far-right，间隔太开）；${maxOnStage === 3 ? "三人同台用 far-left / center / far-right（camera near，focus 5，track 0），默认 near 群像；近景只拍单人特写（close/very-close，focus 指向一个人），不用 far（1.8× 会切掉两侧角色）或群像推近" : `同台最多 ${maxOnStage} 人，第 3 人必须等一人退场后再进场`}；不要用 center+right 或 center+left（会重叠）。一场最多 2 次 positions 变化；换组时让已有人物保持原位，只让 1 人进出；已出场角色微调位置会由 MoveToDirection 平滑移动（不要靠 Out+In 闪人）。
 - say beat：{"say": 角色 cast id, "text": 台词, "thought": 可选布尔, "ignoreLipSync": 可选布尔, "hideTalk": 可选布尔, "motion": 可选说话者动作, "expression": 可选说话者表情, "lookAt": 可选或"stop", "focus": 可选, "camera": 可选, "track": 可选, "zoom": 可选, "zoomDuration": 可选, "focusTargetHead": 可选布尔, "ease": 可选, "actions": 可选, "id": 可选}。说话者必须已经站在舞台上。**不写 focus/camera/track 就保持当前镜头**；同一组连续对话不要每句都写镜头字段。有 motion 就必须写 expression；没有 motion 就尽量不改表情。
 - narrate beat：{"narrate": 旁白文字, "thought": 可选, "ignoreLipSync": 可选, "hideTalk": 可选, "focus": 可选, "camera": 可选, "track": 可选, "zoom": 可选, "zoomDuration": 可选, "actions": 可选}。旁白的 actions 必须写 cast。narrate 全场 0~2 句，放在开场、沉默反应或收尾，用「（……）」这种短句，不要小说式描写。
