@@ -461,6 +461,29 @@ const formatUnderstandingBlock = (plan) => {
   return parts.length ? `\n${parts.join("\n\n")}\n` : "";
 };
 
+/**
+ * Downstream-stage anchors taken from the cast pass: mid-scene turning point, opening motif,
+ * closing callback and the user's explicit asks. Keeps storyboard cuts, BGM stops, pause beats,
+ * motion peaks and voice-direction peaks on the planned beat instead of spreading them thin.
+ */
+const formatDirectingAnchors = (plan) => {
+  const u = plan?.understanding;
+  if (!u) return "";
+  const lines = [];
+  if (u.turningPoint) {
+    lines.push(`- 中段转折点（镜头/BGM/停顿/动作与声演峰值优先落在这里）：${u.turningPoint}`);
+  }
+  if (u.openingMotif) lines.push(`- 开场日常意象（前 1~4 句具体出现）：${u.openingMotif}`);
+  if (u.closingCallback) {
+    lines.push(`- 收尾回扣（结尾 2~3 句轻巧呼应，不要升华说教）：${u.closingCallback}`);
+  }
+  if (u.explicitRequests?.length) {
+    lines.push(`- 用户明示要求（必须演到位）：${u.explicitRequests.join("；")}`);
+  }
+  if (u.emotionalArc) lines.push(`- 整体情绪弧线：${u.emotionalArc}`);
+  return lines.length ? `\n## 导演锚点（选角阶段已规划，务必对齐）\n${lines.join("\n")}\n` : "";
+};
+
 const packExcerptsCleanly = (items, budget) => {
   if (!Array.isArray(items) || !items.length || budget <= 0) return "";
   const kept = [];
@@ -614,6 +637,25 @@ export const buildDialogueMessages = ({ plan, catalog, request, config, ragConte
     request, plan, ragContext, stage: "dialogue", maxChars: 2400,
   });
 
+  const u = plan.understanding;
+  const nameOf = new Map((plan.cast || []).map((c) => [c.id, c.name]));
+  const craftAnchors = [
+    u?.openingMotif
+      ? `  - 开场意象：前 1~4 句让「${u.openingMotif}」以具体的动作、声音或触感出现，让物件先替角色承载情绪，不要用台词解释它。`
+      : "",
+    u?.turningPoint
+      ? `  - 中段转折：在「${u.turningPoint}」这一拍让语气或话题真正拐弯（抢话、突然安静、答非所问、说出真心话又马上岔开），转折前后各留一句短反应。`
+      : "",
+    u?.closingCallback
+      ? `  - 收尾回扣：结尾 2~3 句用「${u.closingCallback}」轻巧呼应开场意象，说完就收，不做总结陈词。`
+      : "",
+    u?.characterGoals?.length
+      ? `  - 表里动机：${u.characterGoals
+        .map((g) => `${nameOf.get(g.cast) || g.cast || "角色"}（想：${g.wants || "—"} / 藏：${g.hides || "—"}）`)
+        .join("；")}。隐瞒的部分只能从停顿、改口、转移话题里漏出来。`
+      : "",
+  ].filter(Boolean).join("\n");
+
   return [
     {
       role: "system",
@@ -657,7 +699,9 @@ ${castLines}
 - 只写说出口的话。不要括号动作（例如「（笑）」）、不要「她转过头」这类叙述；唯一的例外是 narrate。
 - narrate 全场 0~2 条，用「（……）」这种短句，放在开场、沉默反应或收尾；不要用旁白推进剧情。
 - 允许重复对方的话、停顿、欲言又止；不要每句都完整主谓宾。
-- 结尾用一句短话、一个没说完的句子或一句日常收束，不要总结主题，不要写“未完待续”。
+- 角色化学反应：允许抢话、听错、各说各的再重新对上、用口头禅或昵称互怼；不要每句都接得严丝合缝像在念对白稿。
+- 全片至少 3~4 处把话说到一半改成破折号或省略号，或先答非所问再绕回来。
+- 结尾用一句短话、一个没说完的句子或一句日常收束，不要总结主题，不要写“未完待续”。${craftAnchors ? `\n${craftAnchors}` : ""}
 - 台词里不要提镜头、分镜、BGM 或“场景”。
 
 ## 写完后自检（不要输出自检过程）
@@ -1048,8 +1092,7 @@ export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, conf
 小事件：${plan.event || request.prompt || "一段日常对话。"}
 ${plan.logline ? `一句话：${plan.logline}` : ""}
 整体情绪：${plan.tone || "温暖日常"}
-${plan.understanding?.emotionalArc ? `情绪弧线：${plan.understanding.emotionalArc}` : ""}
-出场角色：
+${formatDirectingAnchors(plan)}出场角色：
 ${castBlock(plan)}
 ${formatWorldviewCues(ragContext, 600)}
 
@@ -1122,6 +1165,7 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
 - **扩展运镜、演出特效与声音（按剧情动机使用，静坐对话可为 0，所有开关效果用完必收回）**：
   - 建议写 ${budgetCount(0, budget.pedestal)} 个 pedestal（蹲下找东西用 -0.25，静坐对话可为 0）、${budgetCount(0, budget.panV2)} 个 pan（多句倾诉/换组横移用 -12~12，ease "OutSine" 或 "Linear"，静坐对话可为 0）、${budgetCount(0, budget.dof)} 个 dof（背景虚化用 "dof": 0.5, "dofLayers": 0；**绝不虚化聚焦说话者**，角色 dofLayers 2 必须写 dofTarget 指向非说话者）、独立 look 最多 ${gaze.independentMax} 个（计入总视线）；Se 约 ${budget.se} 条（只能写上方清单 cue；(none) 时不写），Track 约 ${budget.track} 次（close 自动限幅 ±0.25）。
   - 动机触发：情绪转折用 ease "OutSine" + zoom + 背景 dof + bgm: "stop"；沉默停顿用 hideTalk: true + pause（>= 0.6s 自动隐藏对话窗）；省略号/心声设 thought: true / ignoreLipSync: true；蹲起/走位用 move {dir: "down"|"up", distance, duration} + focusTargetHead: true；歪头用 angle {z}；惊呼爆发用 shake {target: "ui", power: 3~5}；回忆独白用 postEffect / frame / brightness {target: "bg", value: 0.5} / fadeColor "#FFFFFF" / transition "dissolve"，结束时必须成对写 postEffectStop: true / frameStop: true / brightness 1 / look: "stop" / role: 0 / tilt: 0。
+- **对齐中段转折点**：把 BGM 停/换、pause、推近（close）、Pedestal/Pan 与动作峰值优先放在「导演锚点」里的转折点前后 1~3 句；开场意象句给一个安静的停顿或特写，收尾回扣句不要再加大动作或换机位。
 - 听者反应写进 actions（at: 0），**每句最多 1 条**，cast 必须是台上的其他角色；不要给说话者本人写 actions，也不要一句叠两个听者。
 - focus 优先写构图点/位置，角色 focus 只给 close 近景和情绪最重的 1~2 句；close / very-close 必须 focus 到角色 id 或该角色的位置，不要用 focus 5。track 只在换组/群像横移时写，-4~4，双人通常 0~1 次。
 - 没有合适的动作/表情/特效就省略字段，不要编清单之外的名字。
@@ -2238,9 +2282,7 @@ export const buildVoiceDirectionMessages = ({ plan, doc, request = {}, config = 
 小事件：${plan?.event || request.prompt || "一段日常对话。"}
 ${plan?.logline ? `一句话：${plan.logline}` : ""}
 整体情绪：${plan?.tone || "温暖日常"}
-${plan?.understanding?.emotionalArc ? `情绪弧线：${plan.understanding.emotionalArc}` : ""}
-${plan?.understanding?.relationshipDynamic ? `关系张力：${plan.understanding.relationshipDynamic}` : ""}
-出场角色：
+${plan?.understanding?.relationshipDynamic ? `关系张力：${plan.understanding.relationshipDynamic}\n` : ""}${formatDirectingAnchors(plan)}出场角色：
 ${plan ? castBlock(plan) : "(未提供)"}
 
 ## 情绪标签说明
@@ -2248,6 +2290,10 @@ ${labelHint}
 
 ## 已分镜台词（按顺序，含 Live2D 表情与动作）
 ${lineList}
+
+## 声演规则
+- specialScene、最慢的语速与最不稳的气息优先落在「导演锚点」的中段转折点附近；开场意象句和收尾回扣句保持克制（常态语速、温柔或轻微情绪），不要提前把情绪拉满。
+- 每句 ttsCaption 要写出这句话独有的呼吸与停顿，不要整场复用同一条模板描述；同一角色相邻台词的语气要连贯，只在剧情真的转折时换档。
 
 ## 输出 JSON
 {

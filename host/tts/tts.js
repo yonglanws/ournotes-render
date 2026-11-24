@@ -561,6 +561,9 @@ export const translateLines = async ({ llm, texts, lines = null, from, to, signa
     `You are a professional voice-acting translator. Translate each numbered ${from} dialogue line into natural spoken ${to}.`,
     "Return ONLY a JSON array of strings, one translation per input line, same order and count. Do not include speaker names, brackets, numbering, explanations, or markdown.",
     "Match each speaker's register, tone, politeness, and emotional direction when provided in brackets.",
+    "Keep every speaker's voice distinct: preserve their first-person pronoun, sentence-final particles, nickname/honorific habits and level of politeness. Never normalise all characters into the same neutral polite register.",
+    "Keep names and nicknames exactly as the pairwise address anchors say (e.g. 〇〇ちゃん / 〇〇先輩); never swap a nickname for a full name or a surname.",
+    "Preserve the line's shape: a 2~6 character reaction stays a short 「……うん。」 rather than growing into a full sentence; a mid-sentence dash or ellipsis stays an unfinished, trailing-off line.",
   ];
   if (Array.isArray(pairwiseAddress) && pairwiseAddress.length) {
     const addrRows = pairwiseAddress

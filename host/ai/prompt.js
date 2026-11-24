@@ -308,6 +308,29 @@ export const officialDenominatorNote = () =>
   `按有文本行是 ${pct1(OFFICIAL_TARGETS.distance4TextLineShare)}%。`;
 
 // `plan`: the director's plan (object or text), shown to the script writer as notes.
+/**
+ * Stage-1 anchors for the single-pass prompt (turning point, opening motif, closing callback and the
+ * user's explicit asks). `plan` is either the structured cast plan or a plain notes string.
+ */
+const singleModeAnchors = (plan) => {
+  if (!plan || typeof plan !== "object") return "";
+  const u = plan.understanding;
+  if (!u) return "";
+  const lines = [];
+  if (u.turningPoint) {
+    lines.push(`- 中段转折点（镜头/BGM/停顿/动作与声演峰值优先落在这里）：${u.turningPoint}`);
+  }
+  if (u.openingMotif) lines.push(`- 开场日常意象（前 1~4 句具体出现）：${u.openingMotif}`);
+  if (u.closingCallback) {
+    lines.push(`- 收尾回扣（结尾 2~3 句轻巧呼应，不要升华说教）：${u.closingCallback}`);
+  }
+  if (Array.isArray(u.explicitRequests) && u.explicitRequests.length) {
+    lines.push(`- 用户明示要求（必须演到位）：${u.explicitRequests.join("；")}`);
+  }
+  if (u.emotionalArc) lines.push(`- 整体情绪弧线：${u.emotionalArc}`);
+  return lines.length ? `\n## 导演锚点（务必对齐）\n${lines.join("\n")}\n` : "";
+};
+
 export const buildStoryMessages = ({ catalog, request, config, plan = null, ragContext = null }) => {
   const language = request.language || catalog.language;
   const title = request.title || config.story.title || "";
@@ -451,7 +474,12 @@ export const buildStoryMessages = ({ catalog, request, config, plan = null, ragC
   const planNotes = plan
     ? `\n## 导演计划（参考，不要照抄字段）\n${(typeof plan === "string" ? plan : JSON.stringify(plan)).slice(0, MAX_PLAN_CHARS)}\n`
     : "";
-  const ragNotes = ragContext?.promptBlock ? `\n${ragContext.promptBlock}\n` : "";
+  // Single-pass mode carries one structured canon block with an explicit no-copy guardrail, plus the
+  // stage-1 anchors (turning point / motif / closing callback) when a plan object is available.
+  const anchors = singleModeAnchors(plan);
+  const ragNotes = ragContext?.promptBlock
+    ? `\n## 官方剧情与设定参考（仅用于核对事实、关系与口吻，严禁照抄原句或复述原剧情）\n${ragContext.promptBlock.trim()}\n\n（以上官方参考只用于学习称呼、断句、潜台词与互动节奏，严禁照抄原句或复述原事件。）\n`
+    : "";
 
   const user = `## 任务
 ${request.mode === "chat"
@@ -465,7 +493,7 @@ ${chatNote}${historyBlock}
 - 台词总量 ${lineRange} 条（目标约 ${lineBudget} 条，按有文本 Talk 行计）；一场戏只推进一个事件或一个情绪转折。
 - 可用的底本 base：${catalog.manifest}（必须原样写入脚本的 base 字段）
 - 可用语言：${(catalog.languages || [language]).filter(Boolean).join(", ")}
-${planNotes}${ragNotes}
+${planNotes}${anchors}${ragNotes}
 ## 官方节奏（30 部官方样本：8 部本地章节 + 22 部双人友情戏）
 - 台词：整条台词常见 1~${OFFICIAL_TARGETS.lineCharsP90} 字（均值 ${fixed(OFFICIAL_TARGETS.lineCharsMean, 1)} 字、中位 ${OFFICIAL_TARGETS.lineCharsMedian}、p90 ${OFFICIAL_TARGETS.lineCharsP90}）；显式换行片段常见 7~17 字、均值 ${fixed(OFFICIAL_TARGETS.segmentCharsMean, 1)} 字；约 ${pct(OFFICIAL_TARGETS.twoLineShare)}% 两行，三行以上不足 1%；2~6 字短反应约 ${pct(OFFICIAL_TARGETS.shortShare)}%；省略号约 ${pct(OFFICIAL_TARGETS.ellipsisShare)}%、问号约 ${pct(OFFICIAL_TARGETS.questionShare)}%、叹号约 ${pct(OFFICIAL_TARGETS.exclaimShare)}%。
 - 话轮：约 ${pct(OFFICIAL_TARGETS.soloRunShare)}% 的连续说话人段只有一句，均值约 ${fixed(OFFICIAL_TARGETS.speakerRunMean, 1)} 句；官方单集约 ${OFFICIAL_TARGETS.textLinesPerEpisodeMin}~${OFFICIAL_TARGETS.textLinesPerEpisodeMax} 条有文本台词（均值约 ${fixed(OFFICIAL_TARGETS.textLinesPerEpisodeMean, 1)}，时长约 1~2.5 分钟），本场按 ${OFFICIAL_TARGETS.linesPerMinute} 条/分钟换算成上面的目标范围。默认 1 人开场，只有剧情需要时才让 2 人从第一拍同场；否则第二人 2~4 句后进场；不要机械一人一句，也不要每次都写长段。
@@ -522,6 +550,12 @@ ${JSON.stringify(example, null, 2)}
  "pedestal": -0.2, "pedestalDuration": 1.5,
  "pan": 12, "panDuration": 2.5, "panFocusSlide": 0.5, "dof": 0.4, "dofDuration": 1.5, "dofLayers": 2,
  "look": -0.4, "lookY": 0.1, "lookDuration": 0.5, ${exampleSe ? `"se": ${JSON.stringify(exampleSe)}, "seDuration": 2, "seDelay": 0.2, ` : ""}"motionFadeIn": ${OFFICIAL_TARGETS.motionFadeInDefault}, "motionWait": false}
+
+## 官方质感与反 AI 套话（Show, Don't Tell）
+- 用具体物件、转移话题、打断与迟疑停顿（……、——）侧面流露情绪；禁止心理咨询式独白与直白情绪总结（「其实我一直想说」「谢谢你总是这么温柔」「今天的经历让我明白」「内心深处」「温柔地包容」「心里暖暖的」）。
+- 结尾最后 1~2 句不要升华说教或大团圆总结，收在安静的日常余韵、小约定、轻描淡写的吐槽或未说完的半句话里。
+- 允许抢话、听错、答非所问；不要每句都接得严丝合缝。
+- 若上方提供了官方参考，只用于核对事实、关系与口吻，严禁照抄原句或复述原事件。
 
 ## 台词与角色
 - 每个角色要有自己的句长和语气：寡言角色 4~10 字、常带「……」、少分两行；活泼角色 16~24 字、可两行、感叹号多；稳重角色 12~18 字、少感叹号；嘴硬角色 12~18 字、短句反问；随性角色 4~8 字、答非所问。
