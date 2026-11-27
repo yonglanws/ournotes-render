@@ -1,7 +1,7 @@
 // Entry point: node host/main.js
 // Loads config.yaml, prepares the site catalog, the LLM and TTS clients, the queue and the HTTP API.
 import path from "node:path";
-import { loadConfig, ensureDirs, publicConfig, ROOT } from "./config.js";
+import { loadConfig, ensureDirs, publicConfig, validateConfigHints, ROOT } from "./config.js";
 import { runDoctor } from "./doctor.js";
 import { Logger } from "./util/logger.js";
 import { StoryCatalog } from "./story/catalog.js";
@@ -36,6 +36,7 @@ const main = async () => {
   logger.info(`config: ${config.configFile || "built-in defaults (no config.yaml)"}`);
   for (const issue of config.issues.warnings) logger.warn(`config: ${issue.path}: ${issue.message}`);
   for (const issue of config.issues.errors) logger.error(`config: ${issue.path}: ${issue.message}`);
+  for (const hint of validateConfigHints(config)) logger.warn(`hint: ${hint}`);
 
   try {
     const ffmpeg = validateFfmpeg(config.video.ffmpegPath || "");
@@ -48,7 +49,7 @@ const main = async () => {
   catch (e) { logger.warn(`browser: ${e.message}`); }
 
   let catalog = null;
-  if (config.paths.site) {
+  if (!config.assets?.cloudOnly && config.paths.site) {
     try {
       catalog = new StoryCatalog({ dir: config.paths.site, language: config.story.language,
         maxModels: config.story.maxModels, cast: config.story.cast, logger: logger.child("site") });
@@ -57,7 +58,7 @@ const main = async () => {
     } catch (e) {
       logger.error(`site: ${e.message}`);
     }
-  } else if (config.paths.siteFormat) {
+  } else if (!config.assets?.cloudOnly && config.paths.siteFormat) {
     try {
       catalog = new SiteFormatCatalog({ dir: config.paths.siteFormat, language: config.story.language,
         personas: config.story.personas, base: config.story.base, logger: logger.child("site") });
@@ -81,7 +82,7 @@ const main = async () => {
         base: config.story.base,
         logger: logger.child("site"),
       });
-      logger.info(`cloud-site: ${cloudDir} (${catalog.bases().length} base story/stories)`);
+      logger.info(`cloud-site${config.assets?.cloudOnly ? " [cloudOnly]" : ""}: ${cloudDir} (${catalog.bases().length} base story/stories)`);
     } catch (e) {
       logger.error(`cloud-site: ${e.message}`);
     }
@@ -93,6 +94,9 @@ const main = async () => {
       { logger: logger.child("llm"), allowPrivate: config.security.allowPrivateServiceEndpoints });
     logger.info(`llm: ${config.llm.enabled ? `${config.llm.model} @ ${config.llm.baseUrl}` : "disabled"}` +
       (config.llm.enabled && !config.secrets.llmApiKey ? " (no API key in the configured environment variable)" : ""));
+    logger.info(
+      `personas: ${(config.story.personas || []).length} loaded (dirs=${(config.story.personaDirs || []).length})`,
+    );
   } catch (e) {
     logger.error(`llm: ${e.message}`);
   }

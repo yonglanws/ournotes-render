@@ -6,7 +6,7 @@ import js from "@eslint/js";
 import globals from "globals";
 
 export default [
-  { ignores: ["dist/", "resources/", "output/", "host/node_modules/"] },
+  { ignores: ["dist/", "resources/", "output/", "cache/", "host/node_modules/", "native/**/target/"] },
   js.configs.recommended,
   {
     languageOptions: {

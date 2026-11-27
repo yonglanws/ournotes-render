@@ -203,16 +203,23 @@ export class ApiServer {
     }
     sendJson(res, 200, {
       success: true, service: "ournotes-player-host", version, uptimeSeconds: Math.round((Date.now() - this.startedAt) / 1000),
-      site: this.config.paths.site
+      site: !this.config.assets?.cloudOnly && this.config.paths.site
         ? { configured: true, kind: "product", ...(authed ? { dir: this.config.paths.site } : {}) }
-        : this.config.paths.siteFormat
+        : !this.config.assets?.cloudOnly && this.config.paths.siteFormat
           ? { configured: true, kind: "site-format", ...(authed ? { dir: this.config.paths.siteFormat } : {}) }
-          : { configured: false },
+          : this.catalog
+            ? {
+                configured: true,
+                kind: this.config.assets?.cloudOnly ? "cloud-only" : "cloud-auto",
+                ...(authed && this.catalog.dir ? { dir: this.catalog.dir } : {}),
+              }
+            : { configured: false },
       queue: this.queue.summary(),
       render: { concurrency: this.config.queue.concurrency, gpu: this.config.render.gpu },
       ffmpeg, browser,
       llm: { configured: this.config.llm.enabled && !!this.config.llm.model, model: this.config.llm.model,
              key: !!this.config.secrets.llmApiKey,
+             personas: (this.config.story?.personas || []).length,
              concurrency: this.llm?.concurrency ?? this.config.llm.concurrency ?? 1,
              active: this.llm?.activeRequests ?? 0, waiting: this.llm?.waitingRequests ?? 0 },
       tts: {

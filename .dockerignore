@@ -1,0 +1,43 @@
+# VCS & editor metadata
+.git
+.github
+.gitignore
+.gitattributes
+.idea
+.vscode
+.zcode
+.mimosa
+
+# Build & test outputs (rebuilt cleanly inside Docker builder stage)
+node_modules
+dist
+build
+coverage
+.eslintcache
+.pytest_cache
+.ruff_cache
+logs
+*.log
+tests
+native/ournotes-export-rs/target
+
+# Persistent runtime data & user-specific secrets/configs
+output
+cache
+config.yaml
+voices.yaml
+voices.local.yaml
+.env
+.env.*
+!.env.example
+
+# Local downloaded story sites (use cloudOnly or bind-mount at runtime)
+resources
+
+# Docs & unrelated local artifacts
+docs
+release-notes
+*.md
+!personas/**/*.md
+astrbot_plugin_ournotes_script*
+docker-compose*.yml

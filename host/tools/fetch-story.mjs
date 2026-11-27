@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolvePublicUrl } from "../net/urlGuard.js";
+import { assertOfficialRemoteUrl } from "./site-story.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_BASE = "https://storage.bdon.moe/moenotes";
@@ -73,9 +73,9 @@ const checkUrl = async (url, what) => {
   const u = url instanceof URL ? url : new URL(String(url));
   if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`${what}: only http and https are allowed`);
   const key = `${u.protocol}//${u.host}`;
-  if (!checkedHosts.has(key)) checkedHosts.set(key, resolvePublicUrl(u.href, what).catch((e) => {
+  if (!checkedHosts.has(key)) checkedHosts.set(key, assertOfficialRemoteUrl(u.href).catch((e) => {
     checkedHosts.delete(key);
-    throw e;
+    throw new Error(`${what}: ${e.message}`, { cause: e });
   }));
   await checkedHosts.get(key);
   return u;

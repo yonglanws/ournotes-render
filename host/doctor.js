@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { findBrowser } from "../scripts/lib/story-author/chrome.js";
+import { isExcludedPersonaPathOrTarget } from "./ai/personas.js";
 import { validateFfmpeg } from "./render/ffmpeg.js";
 import { voiceSummary } from "./tts/voices.js";
 
@@ -49,7 +50,7 @@ export const runDoctor = (config, { logger = console } = {}) => {
     if (!checks[key].ok) issue(errors, warnings, `paths.${key}`, checks[key].detail);
   }
 
-  if (config.paths.site) {
+  if (!config.assets?.cloudOnly && config.paths.site) {
     if (!fs.existsSync(config.paths.site) || !fs.statSync(config.paths.site).isDirectory()) {
       checks.site = { ok: false, detail: `not a directory: ${config.paths.site}` };
       issue(errors, warnings, "paths.site", checks.site.detail);
@@ -63,7 +64,7 @@ export const runDoctor = (config, { logger = console } = {}) => {
         issue(errors, warnings, "paths.site", checks.site.detail);
       }
     }
-  } else if (config.paths.siteFormat) {
+  } else if (!config.assets?.cloudOnly && config.paths.siteFormat) {
     const dir = config.paths.siteFormat;
     const storiesDir = path.join(dir, "stories");
     const hasStories = fs.existsSync(path.join(dir, "stories.json")) ||
@@ -79,13 +80,14 @@ export const runDoctor = (config, { logger = console } = {}) => {
   } else {
     const cloudDir = path.join(config.paths.cache, "cloud-site");
     const seeded = fs.existsSync(path.join(cloudDir, "stories.json")) && fs.existsSync(path.join(cloudDir, "models.json"));
+    const cloudMode = config.assets?.cloudOnly ? "cloud-only" : "cloud-auto";
     checks.site = {
       ok: true,
-      mode: "cloud-auto",
+      mode: cloudMode,
       dir: cloudDir,
       detail: seeded
-        ? `${cloudDir} (cloud-site ready)`
-        : `cloud-auto: will bootstrap lightweight runtime into ${cloudDir}`,
+        ? `${cloudDir} (${cloudMode} ready)`
+        : `${cloudMode}: will bootstrap lightweight runtime into ${cloudDir}`,
     };
   }
 
@@ -126,9 +128,25 @@ export const runDoctor = (config, { logger = console } = {}) => {
   }
 
   checks.personas = { ok: true, detail: `${(config.story.personas || []).length} character sheet(s)` };
-  if (config.story.personaDirs?.length && !(config.story.personas || []).length) {
-    checks.personas = { ok: false, detail: `no *.md character sheet found in ${config.story.personaDirs.join(", ")}` };
+  const configuredPersonaDirs = Array.isArray(config.story.personaDirs) ? config.story.personaDirs : [];
+  const missingPersonaDirs = configuredPersonaDirs.filter((dir) => {
+    try {
+      return !fs.existsSync(dir) || !fs.statSync(dir).isDirectory();
+    } catch {
+      return true;
+    }
+  });
+  const excludedPersonaDirs = configuredPersonaDirs.filter((dir) => isExcludedPersonaPathOrTarget(dir));
+  if (configuredPersonaDirs.length && !(config.story.personas || []).length) {
+    checks.personas = { ok: false, detail: `no *.md character sheet found in ${configuredPersonaDirs.join(", ")}` };
     issue(errors, warnings, "story.personaDirs", checks.personas.detail);
+  } else {
+    if (missingPersonaDirs.length) {
+      issue(null, warnings, "story.personaDirs", `missing persona directory: ${missingPersonaDirs.join(", ")}`);
+    }
+    if (excludedPersonaDirs.length) {
+      issue(null, warnings, "story.personaDirs", `excluded PJSK persona path skipped: ${excludedPersonaDirs.join(", ")}`);
+    }
   }
 
   checks.llm = {

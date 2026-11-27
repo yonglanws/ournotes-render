@@ -14,11 +14,15 @@ import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { compileScript, checkScript, cueLabel, fontFamily, parseScript, withBrowserFonts } from "../../scripts/lib/story-author/script.js";
 import { STORY_LANGUAGES } from "../../src/story/params.js";
 import { assertPublicHttpUrl, isPrivateAddress, resolvePublicUrl } from "../net/urlGuard.js";
 import { ensureStageFocusPoints, hasValidStageFocusPoints, loadCloudCatalog } from "../story/cloudCatalogData.js";
+import { fileExistsNonEmptyAsync, writeAtomicAsync } from "../story/fsAsync.js";
 import { applyMusicGuide, applySoundGuide, applyStageGuide, loadResourceGuide } from "../story/resourceGuide.js";
+
+const gzipAsync = promisify(zlib.gzip);
 
 export const OFFICIAL_ASSET_BASE_URL = "https://assets.bdon.moe";
 
@@ -54,6 +58,8 @@ export const writeAtomic = (file, data) => {
   fs.renameSync(tmp, file);
 };
 
+export { writeAtomicAsync };
+
 export const writeAsset = (site, bytes, ext = "json") => {
   const sha = crypto.createHash("sha256").update(bytes).digest("hex");
   const gz = zlib.gzipSync(bytes);
@@ -63,6 +69,17 @@ export const writeAsset = (site, bytes, ext = "json") => {
   // Content-addressed: identical bytes are already there. Skipping the rewrite also stops a second job from
   // truncating a font/asset another render page is streaming.
   if (!fs.existsSync(dest)) writeAtomic(dest, gz);
+  return { asset: rel, size: bytes.length, stored: gz.length };
+};
+
+export const writeAssetAsync = async (site, bytes, ext = "json") => {
+  const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+  const gz = await gzipAsync(bytes);
+  const rel = `assets/${sha}.${ext}.gz`;
+  const dest = path.join(site, rel);
+  if (!(await fileExistsNonEmptyAsync(dest))) {
+    await writeAtomicAsync(dest, gz, { ignoreIfExists: true });
+  }
   return { asset: rel, size: bytes.length, stored: gz.length };
 };
 
@@ -1648,7 +1665,7 @@ export const ensureOfficialAssetBundles = async ({
     if (!entry || !isSafeRelPath(rel) || !isSafeRelPath(entry.asset)) return;
     if (bundleFiles[rel]) return;
     const raw = await downloadEntryRaw(entry);
-    bundleFiles[rel] = writeAsset(site, raw, extOfRelPath(rel));
+    bundleFiles[rel] = await writeAssetAsync(site, raw, extOfRelPath(rel));
   };
 
   const mirrorRemoteShaders = async (remoteManifest, wantedNames) => {
@@ -1842,16 +1859,15 @@ export const ensureOfficialAssetBundles = async ({
     }
   }
 
-  if (dirtyFrames) bundleFiles["frames.json"] = writeAsset(site, Buffer.from(JSON.stringify(framesDoc)));
-  if (dirtyPost) bundleFiles["posteffects.json"] = writeAsset(site, Buffer.from(JSON.stringify(postEffectsDoc)));
-  if (dirtyEffects) bundleFiles["effects.json"] = writeAsset(site, Buffer.from(JSON.stringify(effectsDoc)));
-  if (dirtyStills) bundleFiles["stills.json"] = writeAsset(site, Buffer.from(JSON.stringify(stillsDoc)));
-  if (dirtyUi) bundleFiles["ui/ui.json"] = writeAsset(site, Buffer.from(JSON.stringify(uiDoc)));
-  if (dirtyShaders) bundleFiles["shaders/shaders.json"] = writeAsset(site, Buffer.from(JSON.stringify([...shaderMap.values()])));
-  if (cached.length || fs.existsSync(bundlePath)) {
+  if (dirtyFrames) bundleFiles["frames.json"] = await writeAssetAsync(site, Buffer.from(JSON.stringify(framesDoc)));
+  if (dirtyPost) bundleFiles["posteffects.json"] = await writeAssetAsync(site, Buffer.from(JSON.stringify(postEffectsDoc)));
+  if (dirtyEffects) bundleFiles["effects.json"] = await writeAssetAsync(site, Buffer.from(JSON.stringify(effectsDoc)));
+  if (dirtyStills) bundleFiles["stills.json"] = await writeAssetAsync(site, Buffer.from(JSON.stringify(stillsDoc)));
+  if (dirtyUi) bundleFiles["ui/ui.json"] = await writeAssetAsync(site, Buffer.from(JSON.stringify(uiDoc)));
+  if (dirtyShaders) bundleFiles["shaders/shaders.json"] = await writeAssetAsync(site, Buffer.from(JSON.stringify([...shaderMap.values()])));
+  if (cached.length || (await fileExistsNonEmptyAsync(bundlePath))) {
     bundle.updatedAt = new Date().toISOString();
-    fs.mkdirSync(site, { recursive: true });
-    writeAtomic(bundlePath, JSON.stringify(bundle, null, 2));
+    await writeAtomicAsync(bundlePath, JSON.stringify(bundle, null, 2));
   }
 
   return {

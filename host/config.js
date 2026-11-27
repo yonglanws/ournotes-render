@@ -8,24 +8,56 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
-import { loadPersonaDirs, mergePersonas } from "./ai/personas.js";
+import {
+  DEFAULT_BUILTIN_PERSONA_DIR,
+  discoverPersonaDirs,
+  loadPersonaDirs,
+  mergePersonas,
+  resolveBuiltinPersonaDir,
+} from "./ai/personas.js";
 import { assertServiceHttpUrl } from "./net/urlGuard.js";
 import {
   enrichVoiceAliases, mergeVoiceLists, normalizeVoiceTable, validateVoices, voiceSummary,
 } from "./tts/voices.js";
 
+export { DEFAULT_BUILTIN_PERSONA_DIR, resolveBuiltinPersonaDir };
+
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const DEFAULT_BGM_VOLUME = 0.7;
+
+const LINUX_INTEL_CHROME_ARGS = ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan"];
+const LINUX_NVIDIA_CHROME_ARGS = ["--use-angle=vulkan"];
+
+const parseEnvBool = (raw) => !["0", "false", "no", "off"].includes(String(raw ?? "").trim().toLowerCase());
+
+const parsePersonaDirsEnv = (raw) => {
+  if (raw === undefined) return { explicit: false, dirs: [] };
+  const trimmed = String(raw).trim();
+  if (!trimmed) return { explicit: false, dirs: [] };
+  if (["none", "off"].includes(trimmed.toLowerCase())) {
+    return { explicit: true, dirs: [] };
+  }
+  const dirs = trimmed
+    .split(",")
+    .map((d) => d.trim())
+    .filter(Boolean);
+  return { explicit: dirs.length > 0, dirs };
+};
 
 const DEFAULTS = {
   server: { port: 9881, host: "127.0.0.1", cors: false, corsOrigins: [], rateLimitWindowMs: 60000, rateLimitMax: 60 },
   security: { apiKeyEnv: "OURNOTES_API_KEY", allowPrivateServiceEndpoints: false },
   paths: { site: "", siteFormat: "", output: "output", cache: "cache" },
+  assets: { cloudOnly: false },
+  bgm: { enabled: true, volume: DEFAULT_BGM_VOLUME },
   story: { base: "", language: "", font: "sans", title: "", targetMinutes: 3, maxModels: 24, maxLines: 120,
            maxOnStage: 3, cast: [], personas: [], personaDirs: [] },
   llm: { enabled: true, baseUrl: "https://api.openai.com/v1", apiKeyEnv: "OURNOTES_LLM_API_KEY",
          model: "gpt-4.1-mini", temperature: 0.85, maxTokens: 8192, timeoutMs: 120000, retries: 2,
          concurrency: 2,
-         repairRounds: 2, pipeline: "staged", directorPlan: false, voiceDirection: true, translateForTts: true,
+         repairRounds: 2, pipeline: "staged", agentMaxSteps: 10, polishDialogue: true,
+         directorReview: false, condenseDialogue: true, agentFallbackToStaged: true,
+         directorPlan: false, voiceDirection: true, translateForTts: true,
          systemPrompt: "", reasoningEffort: "",
          rag: {
            enabled: true,
@@ -90,7 +122,7 @@ const DEFAULTS = {
     emotion: { enabled: false, labels: [], presets: [] },
   },
   video: { width: 1300, height: 600, fps: 30, jpegQuality: 98, crf: 20, preset: "veryfast", encoder: "auto",
-           captureMode: "auto",
+           codec: "h264", useRustExporter: true, captureMode: "auto",
            audioBitrate: "192k", maxDurationSec: 600, audioSampleRate: 48000, watermark: "", ffmpegPath: "" },
   render: { preset: "standard", gpu: false, chrome: "", chromeArgs: [], core: "", motionsync: "", taskTimeoutMs: 1800000,
             settleFrames: 0 },
@@ -190,19 +222,87 @@ const cleanVoiceShape = (tts) => {
   }
 };
 
+const resolveDefaultConfigFile = () => {
+  const custom = (env("OURNOTES_CONFIG", "OURNOTES_CONFIG_PATH") || "").trim();
+  if (custom) return { file: path.resolve(ROOT, custom), isCustom: true };
+  return { file: path.join(ROOT, "config.yaml"), isCustom: false };
+};
+
+// Apply easy-config hardware/memory profile presets BEFORE fine-grained OURNOTES_* env overrides.
+const applyProfilePresets = (cfg, platform = process.platform) => {
+  const gpuRaw = String(env("OURNOTES_GPU_PROFILE", "OURNOTES_GPU_MODE") || "").trim().toLowerCase();
+  if (gpuRaw === "intel") {
+    cfg.video.encoder = "intel";
+    if (platform === "linux") {
+      cfg.render.gpu = true;
+      if (!Array.isArray(cfg.render.chromeArgs) || cfg.render.chromeArgs.length === 0) {
+        cfg.render.chromeArgs = [...LINUX_INTEL_CHROME_ARGS];
+      }
+    }
+  } else if (gpuRaw === "nvidia") {
+    cfg.video.encoder = "nvidia";
+    if (platform === "linux") {
+      cfg.render.gpu = true;
+      if (!Array.isArray(cfg.render.chromeArgs) || cfg.render.chromeArgs.length === 0) {
+        cfg.render.chromeArgs = [...LINUX_NVIDIA_CHROME_ARGS];
+      }
+    }
+  } else if (gpuRaw === "amd") {
+    cfg.video.encoder = "amd";
+  } else if (gpuRaw === "cpu") {
+    cfg.video.encoder = "libx264";
+    cfg.render.gpu = false;
+  }
+
+  // Memory profile: `low` targets 4-8GB RAM hosts/NAS; `standard` preserves defaults.
+  const memRaw = String(env("OURNOTES_MEMORY_PROFILE") || "").trim().toLowerCase();
+  if (memRaw === "low") {
+    cfg.queue.concurrency = 1;
+    cfg.render.preset = "standard";
+    cfg.video.width = 1300;
+    cfg.video.height = 600;
+    cfg.video.fps = 30;
+    cfg.llm.concurrency = 1;
+    cfg.tts.concurrency = 1;
+  }
+};
+
 // The loaded config with absolute paths and resolved secrets (secrets stay out of JSON serialization: see public()).
-export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "config.yaml"),
-                             logger = console } = {}) => {
+export const loadConfig = ({ file = undefined, logger = console, platform = process.platform } = {}) => {
+  const resolvedDefault = file === undefined ? resolveDefaultConfigFile() : { file, isCustom: false };
+  const configFile = resolvedDefault.file;
   const errors = [];
   const warnings = [];
   let disk = {};
-  if (fs.existsSync(file)) {
+  let configIsFile = false;
+  if (fs.existsSync(configFile)) {
+    let stat = null;
     try {
-      disk = yaml.load(fs.readFileSync(file, "utf8")) || {};
-      if (!isObj(disk)) throw new Error("the document is not a mapping");
+      stat = fs.statSync(configFile);
     } catch (e) {
-      throw new Error(`${file}: ${e.message}`, { cause: e });
+      throw new Error(`${configFile}: ${e.message}`, { cause: e });
     }
+    if (stat.isDirectory()) {
+      logger?.warn?.(
+        `[config] ${configFile} is a directory, not a file; ignoring it and using built-in defaults and env overrides.`,
+      );
+      warnings.push({
+        path: "configFile",
+        message: `${configFile} is a directory, not a file; running with built-in defaults and env overrides`,
+      });
+    } else {
+      configIsFile = true;
+      try {
+        disk = yaml.load(fs.readFileSync(configFile, "utf8")) || {};
+        if (!isObj(disk)) throw new Error("the document is not a mapping");
+      } catch (e) {
+        throw new Error(`${configFile}: ${e.message}`, { cause: e });
+      }
+    }
+  } else if (resolvedDefault.isCustom) {
+    logger?.warn?.(
+      `[config] OURNOTES_CONFIG / OURNOTES_CONFIG_PATH points to a missing file (${configFile}); using built-in defaults and env overrides.`,
+    );
   }
 
   // ---- shape, unknown keys and exact type errors ----------------------------------------------------------------
@@ -220,7 +320,7 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   for (const [section, key] of [
     ["server", "host"], ["paths", "site"], ["paths", "siteFormat"], ["paths", "output"], ["paths", "cache"],
     ["story", "base"], ["story", "language"], ["story", "font"], ["story", "title"],
-    ["llm", "baseUrl"], ["llm", "model"], ["llm", "apiKeyEnv"], ["llm", "reasoningEffort"],
+    ["llm", "baseUrl"], ["llm", "model"], ["llm", "apiKeyEnv"], ["llm", "reasoningEffort"], ["llm", "pipeline"],
     ["tts", "provider"], ["tts", "baseUrl"], ["tts", "apiKeyEnv"], ["tts", "textLang"], ["tts", "promptLang"],
     ["tts", "voicesFile"], ["tts", "mediaType"], ["video", "ffmpegPath"], ["video", "preset"], ["video", "encoder"],
     ["video", "captureMode"], ["video", "audioBitrate"], ["video", "watermark"], ["render", "preset"], ["render", "chrome"], ["render", "core"],
@@ -255,7 +355,15 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
     }
   }
   checkArray(ttsDisk, "voices", "tts.voices", { errors });
-  checkArray(disk.story || {}, "personaDirs", "story.personaDirs", { errors });
+  const rawYamlPersonaDirs = isObj(disk.story) && Object.prototype.hasOwnProperty.call(disk.story, "personaDirs")
+    ? disk.story.personaDirs
+    : undefined;
+  if (rawYamlPersonaDirs === null) {
+    // Treat empty YAML key (`personaDirs:` / `personaDirs: null`) as unset so built-in personas still auto-discover.
+    delete disk.story.personaDirs;
+  } else {
+    checkArray(disk.story || {}, "personaDirs", "story.personaDirs", { errors });
+  }
   checkArray(disk.story || {}, "personas", "story.personas", { errors });
   checkArray(disk.story || {}, "cast", "story.cast", { errors });
   checkArray(disk.server || {}, "corsOrigins", "server.corsOrigins", { errors });
@@ -294,23 +402,70 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
     }
   }
 
-  const cfg = merge(DEFAULTS, disk);
+  const cfg = merge(structuredClone(DEFAULTS), disk);
 
-  // environment overrides
+  // 1. Apply profile presets (OURNOTES_GPU_PROFILE / OURNOTES_GPU_MODE, OURNOTES_MEMORY_PROFILE)
+  //    before fine-grained OURNOTES_* env overrides so explicit per-field env vars always win.
+  applyProfilePresets(cfg, platform);
+
+  // 2. Fine-grained environment overrides
   const set = (obj, key, value) => { if (value !== undefined) obj[key] = value; };
   set(cfg.server, "port", num(env("OURNOTES_PORT"), undefined));
   set(cfg.server, "host", env("OURNOTES_HOST"));
+  if (env("OURNOTES_SERVER_CORS") !== undefined && String(env("OURNOTES_SERVER_CORS")).trim() !== "") {
+    cfg.server.cors = parseEnvBool(env("OURNOTES_SERVER_CORS"));
+  }
+  if (env("OURNOTES_CORS_ORIGINS") !== undefined) {
+    const origins = String(env("OURNOTES_CORS_ORIGINS")).split(",").map((s) => s.trim()).filter(Boolean);
+    if (origins.length > 0) cfg.server.corsOrigins = origins;
+  }
   if (env("OURNOTES_RATE_LIMIT_WINDOW_MS") !== undefined)
     cfg.server.rateLimitWindowMs = num(env("OURNOTES_RATE_LIMIT_WINDOW_MS"), cfg.server.rateLimitWindowMs);
   if (env("OURNOTES_RATE_LIMIT_MAX") !== undefined)
     cfg.server.rateLimitMax = num(env("OURNOTES_RATE_LIMIT_MAX"), cfg.server.rateLimitMax);
+  if (
+    env("OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS") !== undefined &&
+    String(env("OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS")).trim() !== ""
+  ) {
+    cfg.security.allowPrivateServiceEndpoints = parseEnvBool(env("OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS"));
+  }
   set(cfg.paths, "site", env("OURNOTES_SITE"));
   set(cfg.paths, "siteFormat", env("OURNOTES_SITE_FORMAT"));
   set(cfg.paths, "output", env("OURNOTES_OUTPUT"));
   set(cfg.paths, "cache", env("OURNOTES_CACHE"));
+  if (env("OURNOTES_ASSETS_CLOUD_ONLY") !== undefined && String(env("OURNOTES_ASSETS_CLOUD_ONLY")).trim() !== "") {
+    cfg.assets.cloudOnly = parseEnvBool(env("OURNOTES_ASSETS_CLOUD_ONLY"));
+  }
+  if (env("OURNOTES_BGM_ENABLED") !== undefined && String(env("OURNOTES_BGM_ENABLED")).trim() !== "") {
+    cfg.bgm.enabled = parseEnvBool(env("OURNOTES_BGM_ENABLED"));
+  }
+  if (env("OURNOTES_BGM_VOLUME") !== undefined && String(env("OURNOTES_BGM_VOLUME")).trim() !== "") {
+    const v = Number.parseFloat(env("OURNOTES_BGM_VOLUME"));
+    if (Number.isFinite(v)) cfg.bgm.volume = Math.min(Math.max(v, 0), 1);
+  }
+  const personaDirsEnv = parsePersonaDirsEnv(env("OURNOTES_STORY_PERSONA_DIRS"));
+  if (personaDirsEnv.explicit) {
+    cfg.story.personaDirs = personaDirsEnv.dirs;
+  }
+  if (env("OURNOTES_LLM_ENABLED") !== undefined && String(env("OURNOTES_LLM_ENABLED")).trim() !== "") {
+    cfg.llm.enabled = parseEnvBool(env("OURNOTES_LLM_ENABLED"));
+  }
   set(cfg.llm, "baseUrl", env("OURNOTES_LLM_BASE_URL"));
+  set(cfg.llm, "apiKeyEnv", env("OURNOTES_LLM_API_KEY_ENV"));
   set(cfg.llm, "model", env("OURNOTES_LLM_MODEL"));
   set(cfg.llm, "reasoningEffort", env("OURNOTES_LLM_REASONING_EFFORT"));
+  set(cfg.llm, "pipeline", env("OURNOTES_LLM_PIPELINE"));
+  if (env("OURNOTES_LLM_TRANSLATE") !== undefined && String(env("OURNOTES_LLM_TRANSLATE")).trim() !== "") {
+    cfg.llm.translateForTts = parseEnvBool(env("OURNOTES_LLM_TRANSLATE"));
+  }
+  if (env("OURNOTES_LLM_POLISH_DIALOGUE") !== undefined && String(env("OURNOTES_LLM_POLISH_DIALOGUE")).trim() !== "") {
+    cfg.llm.polishDialogue = parseEnvBool(env("OURNOTES_LLM_POLISH_DIALOGUE"));
+  }
+  if (env("OURNOTES_LLM_DIRECTOR_REVIEW") !== undefined && String(env("OURNOTES_LLM_DIRECTOR_REVIEW")).trim() !== "") {
+    cfg.llm.directorReview = parseEnvBool(env("OURNOTES_LLM_DIRECTOR_REVIEW"));
+  }
+  if (env("OURNOTES_LLM_AGENT_MAX_STEPS") !== undefined)
+    cfg.llm.agentMaxSteps = num(env("OURNOTES_LLM_AGENT_MAX_STEPS"), cfg.llm.agentMaxSteps);
   if (env("OURNOTES_LLM_CONCURRENCY") !== undefined)
     cfg.llm.concurrency = num(env("OURNOTES_LLM_CONCURRENCY"), cfg.llm.concurrency);
   if (env("OURNOTES_RAG_ENABLED") !== undefined) {
@@ -327,18 +482,60 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   set(cfg.llm.rag.rerank, "baseUrl", env("OURNOTES_RAG_RERANK_BASE_URL"));
   set(cfg.llm.rag.rerank, "apiKeyEnv", env("OURNOTES_RAG_RERANK_API_KEY_ENV"));
   set(cfg.llm.rag.rerank, "endpointPath", env("OURNOTES_RAG_RERANK_ENDPOINT_PATH"));
+  if (env("OURNOTES_TTS_ENABLED") !== undefined && String(env("OURNOTES_TTS_ENABLED")).trim() !== "") {
+    cfg.tts.enabled = parseEnvBool(env("OURNOTES_TTS_ENABLED"));
+  }
   set(cfg.tts, "provider", env("OURNOTES_TTS_PROVIDER"));
   set(cfg.tts, "baseUrl", env("OURNOTES_TTS_BASE_URL"));
+  set(cfg.tts, "apiKeyEnv", env("OURNOTES_TTS_API_KEY_ENV"));
   set(cfg.tts.irodori, "model", env("OURNOTES_IRODORI_MODEL"));
   if (env("OURNOTES_IRODORI_NUM_STEPS") !== undefined) {
     cfg.tts.irodori.numSteps = num(env("OURNOTES_IRODORI_NUM_STEPS"), cfg.tts.irodori.numSteps);
   }
+  const encoderEnv = (env("OURNOTES_FFMPEG_ENCODER") || "").trim() || (env("OURNOTES_VIDEO_ENCODER") || "").trim();
+  if (encoderEnv) cfg.video.encoder = encoderEnv.toLowerCase();
+  const envVideoWidth = env("OURNOTES_VIDEO_WIDTH") !== undefined ? num(env("OURNOTES_VIDEO_WIDTH"), undefined) : undefined;
+  const envVideoHeight = env("OURNOTES_VIDEO_HEIGHT") !== undefined ? num(env("OURNOTES_VIDEO_HEIGHT"), undefined) : undefined;
+  set(cfg.video, "width", envVideoWidth);
+  set(cfg.video, "height", envVideoHeight);
+  set(cfg.video, "fps", num(env("OURNOTES_VIDEO_FPS"), undefined));
+  set(cfg.video, "crf", num(env("OURNOTES_VIDEO_CRF"), undefined));
+  set(cfg.video, "codec", env("OURNOTES_VIDEO_CODEC"));
   set(cfg.render, "preset", env("OURNOTES_RENDER_PRESET"));
+  if (env("OURNOTES_RENDER_GPU") !== undefined && String(env("OURNOTES_RENDER_GPU")).trim() !== "") {
+    cfg.render.gpu = parseEnvBool(env("OURNOTES_RENDER_GPU"));
+  }
+  if (env("OURNOTES_CHROME_ARGS") !== undefined) {
+    const parsedArgs = String(env("OURNOTES_CHROME_ARGS")).trim().split(/\s+/).filter(Boolean);
+    cfg.render.chromeArgs = parsedArgs;
+  }
   set(cfg.render, "chrome", env("OURNOTES_CHROME"));
   set(cfg.render, "core", env("OURNOTES_CORE"));
+  if (env("OURNOTES_QUEUE_CONCURRENCY") !== undefined) {
+    cfg.queue.concurrency = num(env("OURNOTES_QUEUE_CONCURRENCY"), cfg.queue.concurrency);
+  }
   set(cfg, "logLevel", env("OURNOTES_LOG_LEVEL"));
   if (env("OURNOTES_FFMPEG")) cfg.video.ffmpegPath = env("OURNOTES_FFMPEG");
   if (env("OURNOTES_CAPTURE_MODE") !== undefined) cfg.video.captureMode = env("OURNOTES_CAPTURE_MODE");
+
+  // Strict cloudOnly isolation: ignore local paths.site / paths.siteFormat so only <paths.cache>/cloud-site is used.
+  cfg.assets = isObj(cfg.assets) ? cfg.assets : { cloudOnly: false };
+  cfg.assets.cloudOnly = cfg.assets.cloudOnly === true;
+  if (cfg.assets.cloudOnly) {
+    if (cfg.paths.site || cfg.paths.siteFormat) {
+      warnings.push({
+        path: "assets.cloudOnly",
+        message: "cloudOnly=true ignores local paths.site / paths.siteFormat and uses <paths.cache>/cloud-site exclusively",
+      });
+    }
+    cfg.paths.site = "";
+    cfg.paths.siteFormat = "";
+  }
+
+  // BGM volume & enabled normalization
+  cfg.bgm = isObj(cfg.bgm) ? cfg.bgm : { enabled: true, volume: DEFAULT_BGM_VOLUME };
+  cfg.bgm.enabled = cfg.bgm.enabled !== false;
+  cfg.bgm.volume = Math.max(0, Math.min(1, num(cfg.bgm.volume, DEFAULT_BGM_VOLUME)));
 
   // resolve relative paths against the repository root
   const abs = (p) => (p ? path.resolve(ROOT, String(p)) : "");
@@ -369,8 +566,8 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   const diskVideo = isObj(disk.video) ? disk.video : {};
   const usesStandardDefaults = diskVideo.width === 1300 && diskVideo.height === 600;
   if (cfg.render.preset === "best") {
-    if (diskVideo.width === undefined || usesStandardDefaults) cfg.video.width = presetSize.width;
-    if (diskVideo.height === undefined || usesStandardDefaults) cfg.video.height = presetSize.height;
+    if (envVideoWidth === undefined && (diskVideo.width === undefined || usesStandardDefaults)) cfg.video.width = presetSize.width;
+    if (envVideoHeight === undefined && (diskVideo.height === undefined || usesStandardDefaults)) cfg.video.height = presetSize.height;
   }
   cfg.server.port = Math.max(1, Math.min(65535, Math.round(num(cfg.server.port, 9881))));
   cfg.server.rateLimitWindowMs = Math.max(1000, Math.min(3600000, Math.round(num(cfg.server.rateLimitWindowMs, 60000))));
@@ -380,6 +577,20 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   cfg.video.fps = Math.max(1, Math.min(30, Math.round(num(cfg.video.fps, 30))));
   cfg.video.jpegQuality = Math.max(30, Math.min(100, Math.round(num(cfg.video.jpegQuality, 98))));
   cfg.video.crf = Math.max(0, Math.min(51, Math.round(num(cfg.video.crf, 20))));
+  const codec = String(cfg.video.codec || "h264").trim().toLowerCase();
+  if (!["h264", "hevc"].includes(codec)) {
+    warnings.push({ path: "video.codec",
+                    message: `unknown video codec ${JSON.stringify(cfg.video.codec)}; use h264 or hevc` });
+    cfg.video.codec = "h264";
+  } else {
+    cfg.video.codec = codec;
+  }
+  const useRustEnv = env("OURNOTES_USE_RUST_EXPORTER");
+  if (useRustEnv !== undefined) {
+    cfg.video.useRustExporter = useRustEnv !== "0" && useRustEnv.toLowerCase() !== "false";
+  } else {
+    cfg.video.useRustExporter = cfg.video.useRustExporter !== false;
+  }
   const captureMode = String(cfg.video.captureMode || "auto").trim().toLowerCase();
   if (!["auto", "webcodecs", "pipe"].includes(captureMode)) {
     warnings.push({ path: "video.captureMode",
@@ -420,7 +631,18 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
   cfg.llm.timeoutMs = Math.max(1000, num(cfg.llm.timeoutMs, 120000));
   cfg.llm.retries = Math.max(0, Math.min(8, Math.round(num(cfg.llm.retries, 2))));
   cfg.llm.repairRounds = Math.max(0, Math.min(4, Math.round(num(cfg.llm.repairRounds, 2))));
-  cfg.llm.pipeline = String(cfg.llm.pipeline || "staged").toLowerCase() === "single" ? "single" : "staged";
+  const rawPipeline = String(cfg.llm.pipeline || "staged").trim().toLowerCase();
+  if (["single", "staged", "hybrid", "agent"].includes(rawPipeline)) {
+    cfg.llm.pipeline = rawPipeline;
+  } else {
+    warnings.push({ path: "llm.pipeline", message: `unknown pipeline "${cfg.llm.pipeline}"; falling back to "staged"` });
+    cfg.llm.pipeline = "staged";
+  }
+  cfg.llm.agentMaxSteps = Math.max(4, Math.min(32, Math.round(num(cfg.llm.agentMaxSteps, 10))));
+  cfg.llm.polishDialogue = cfg.llm.polishDialogue !== false;
+  cfg.llm.directorReview = cfg.llm.directorReview === true;
+  cfg.llm.condenseDialogue = cfg.llm.condenseDialogue !== false;
+  cfg.llm.agentFallbackToStaged = cfg.llm.agentFallbackToStaged !== false;
   cfg.llm.directorPlan = cfg.llm.directorPlan === true;
   cfg.llm.voiceDirection = cfg.llm.voiceDirection !== false;
   cfg.llm.rag = isObj(cfg.llm.rag) ? cfg.llm.rag : { ...DEFAULTS.llm.rag };
@@ -529,11 +751,39 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
     : [];
   cfg.story.cast = Array.isArray(cfg.story.cast) ? cfg.story.cast.map(String) : [];
   cfg.story.personas = Array.isArray(cfg.story.personas) ? cfg.story.personas : [];
-  // Character sheets live outside the repository (one *.md per character); the writer gets only the selected cast's
-  // full sheet, so a long sheet does not have to fit in every prompt.
-  cfg.story.personaDirs = Array.isArray(cfg.story.personaDirs)
-    ? cfg.story.personaDirs.map((p) => String(p || "").trim()).filter(Boolean).map((p) => path.resolve(ROOT, p))
-    : [];
+  // story.personaDirs precedence (matching MSST 5cf865b):
+  // 1. Environment variable OURNOTES_STORY_PERSONA_DIRS (non-empty overrides; "none"/"off" opts out; comma-separated)
+  // 2. Explicit story.personaDirs list in config.yaml ([] opts out; [personas, <custom>] extends and overrides; null/omitted falls back to built-in)
+  // 3. Built-in default: when neither env nor YAML specifies personaDirs, auto-load built-in `personas/` (29 non-PJSK sheets)
+  const hasExplicitYamlPersonaDirs = Array.isArray(rawYamlPersonaDirs);
+  const hasExplicitEnvPersonaDirs = personaDirsEnv.explicit;
+  const rawPersonaDirs = [];
+  if (Array.isArray(cfg.story.personaDirs)) {
+    for (const [index, value] of cfg.story.personaDirs.entries()) {
+      if (typeof value === "string" && value.trim()) {
+        rawPersonaDirs.push(value.trim());
+      } else {
+        errors.push({ path: `story.personaDirs[${index}]`, message: "expected a non-empty string" });
+      }
+    }
+  }
+  const builtinPersonaDir = resolveBuiltinPersonaDir(ROOT);
+  if (!hasExplicitEnvPersonaDirs && !hasExplicitYamlPersonaDirs) {
+    cfg.story.personaDirs = builtinPersonaDir ? [builtinPersonaDir] : [];
+  } else if (rawPersonaDirs.some((p) => p.toLowerCase() === "auto")) {
+    const expanded = [];
+    for (const entry of rawPersonaDirs) {
+      if (entry.toLowerCase() === "auto") {
+        if (builtinPersonaDir) expanded.push(builtinPersonaDir);
+        else expanded.push(...discoverPersonaDirs());
+      } else {
+        expanded.push(path.resolve(ROOT, entry));
+      }
+    }
+    cfg.story.personaDirs = [...new Set(expanded)];
+  } else {
+    cfg.story.personaDirs = [...new Set(rawPersonaDirs.map((p) => path.resolve(ROOT, p)))];
+  }
   cfg.story.personas = mergePersonas(loadPersonaDirs(cfg.story.personaDirs, { logger }), cfg.story.personas);
   cfg.tts.emotion = isObj(cfg.tts.emotion) ? cfg.tts.emotion : { enabled: false, labels: [], presets: [] };
   cfg.tts.emotion.enabled = !!cfg.tts.emotion.enabled;
@@ -621,8 +871,83 @@ export const loadConfig = ({ file = env("OURNOTES_CONFIG") || path.join(ROOT, "c
 
   cfg.issues = { errors, warnings };
   cfg.voiceSummary = voiceSummary(cfg.tts);
-  cfg.configFile = fs.existsSync(file) ? path.resolve(file) : null;
+  cfg.configFile = configIsFile ? path.resolve(configFile) : null;
   return cfg;
+};
+
+/**
+ * Actionable startup configuration hints for operators and newcomers (pure function; does not mutate config).
+ * Returns bilingual (ZH + EN) recommendations; returns [] when no common pitfalls are detected.
+ */
+export const validateConfigHints = (config, envObj = process.env) => {
+  const hints = [];
+  if (!config || typeof config !== "object") return hints;
+
+  if (config.llm?.enabled) {
+    const keyName = config.llm.apiKeyEnv || "OURNOTES_LLM_API_KEY";
+    if (!String(envObj?.[keyName] || "").trim()) {
+      hints.push(
+        `[LLM] 已启用 AI 剧本生成，但环境变量 ${keyName} 未设置；请在 .env 或运行环境中设置 ${keyName}=sk-...（使用本地免鉴权 Ollama/vLLM 可忽略）。(LLM enabled but env ${keyName} is empty)`,
+      );
+    }
+    if (Array.isArray(config.story?.personaDirs) && config.story.personaDirs.length > 0) {
+      const missingPersonaDirs = config.story.personaDirs.filter((dir) => {
+        try {
+          return !fs.existsSync(dir) || !fs.statSync(dir).isDirectory();
+        } catch {
+          return true;
+        }
+      });
+      if (missingPersonaDirs.length > 0) {
+        hints.push(
+          `[LLM] story.personaDirs 包含不存在的目录：${missingPersonaDirs.join(", ")}；省略 story.personaDirs 或清空 OURNOTES_STORY_PERSONA_DIRS 将自动加载内置 ${DEFAULT_BUILTIN_PERSONA_DIR}。(Missing story.personaDirs: ${missingPersonaDirs.join(", ")})`,
+        );
+      }
+    }
+  }
+
+  if (config.tts?.enabled) {
+    const summary = config.voiceSummary || voiceSummary(config.tts);
+    const hasIrodoriLora = Boolean(String(config.tts.irodori?.defaultLoraAdapter || "").trim());
+    if (config.tts.provider === "gpt-sovits" && !summary.defaultVoice && summary.count === 0) {
+      hints.push(
+        "[TTS] 已启用 GPT-SoVITS，但未配置 defaultVoice.refAudioPath 且 voices 为空；无配音需求可设 tts.enabled: false 或 OURNOTES_TTS_ENABLED=false。(TTS gpt-sovits has no defaultVoice or voices configured)",
+      );
+    } else if (config.tts.provider === "irodori" && !summary.defaultVoice && !hasIrodoriLora && summary.count === 0) {
+      hints.push(
+        "[TTS] 已启用 IrodoriTTS，但未配置 defaultVoice、defaultLoraAdapter 或 voices；无配音需求可设 tts.enabled: false 或 OURNOTES_TTS_ENABLED=false。(TTS irodori has no voice config)",
+      );
+    }
+  }
+
+  if (config.video && (config.video.width % 2 !== 0 || config.video.height % 2 !== 0)) {
+    hints.push(
+      `[Video] video.width (${config.video.width}) 或 video.height (${config.video.height}) 为奇数；YUV 4:2:0 编码器要求宽高为偶数。(video dimensions must be even)`,
+    );
+  }
+
+  const host = String(config.server?.host || "").trim().toLowerCase();
+  const apiKeyEnvName = config.security?.apiKeyEnv || "OURNOTES_API_KEY";
+  const hasApiKey = Boolean(String(envObj?.[apiKeyEnvName] || config.secrets?.apiKey || "").trim());
+  if ((host === "0.0.0.0" || host === "::") && !hasApiKey) {
+    hints.push(
+      `[Security] 服务监听在 ${config.server.host}:${config.server.port} 且未配置 ${apiKeyEnvName}；公网部署请设置鉴权密钥，仅本机使用建议将 server.host 改为 127.0.0.1。(Listening on ${config.server.host} without ${apiKeyEnvName})`,
+    );
+  }
+
+  if ((config.queue?.concurrency || 1) > 2 && config.render?.preset === "best") {
+    hints.push(
+      `[Render] queue.concurrency (${config.queue.concurrency}) 搭配 best (1920x886) 预设会显著增加内存占用；低内存主机建议设 OURNOTES_MEMORY_PROFILE=low。(High concurrency with best preset)`,
+    );
+  }
+
+  if (config.assets?.cloudOnly && (config.paths?.site || config.paths?.siteFormat)) {
+    hints.push(
+      "[Assets] assets.cloudOnly 已启用，本地 paths.site / paths.siteFormat 将被忽略，仅使用 <paths.cache>/cloud-site。(cloudOnly ignores local site paths)",
+    );
+  }
+
+  return hints;
 };
 
 // The config without secrets and without the multi-KB character sheets, for logs.

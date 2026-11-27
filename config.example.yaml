@@ -1,32 +1,48 @@
 # =============================================================================
 # ournotes host 配置
 # =============================================================================
-# 快速开始：
-#   npm install                       # 仓库根目录一次安装（host 是 npm workspace）
-#   cp config.example.yaml config.yaml
-#   编辑下面标了 ← 的 paths.site / llm / tts 三处
-#   npm run check                     # 检查配置、ffmpeg、Chrome、站点、音色
-#   npm start                         # API: http://127.0.0.1:9881
+# ┌───────────────────────────────────────────────────────────────────────────┐
+# │ 5 分钟极速配置区 / 5-Minute Quick Start                                     │
+# ├───────────────────────────────────────────────────────────────────────────┤
+# │ 推荐使用交互式向导一键生成 config.yaml 和 .env：                              │
+# │   npm run init-config                                                     │
+# │ 或手动复制本模板：                                                          │
+# │   cp config.example.yaml config.yaml                                      │
+# │                                                                           │
+# │ 绝大多数用户只需关注以下 4 项，其余保持默认即可开箱运行：                      │
+# │   1. AI 剧本模型：修改下方 llm.baseUrl + llm.model，并在 .env/环境中设置     │
+# │      OURNOTES_LLM_API_KEY=sk-...（密钥绝不写入 config.yaml）                │
+# │   2. 语音合成 TTS：暂无外部 TTS 服务时，将 tts.enabled 设为 false            │
+# │      （或 OURNOTES_TTS_ENABLED=false），视频仍可正常导出（仅无角色配音）      │
+# │   3. 硬件加速与内存预设：Docker/纯环境变量场景推荐直接设                     │
+# │      OURNOTES_GPU_PROFILE=intel|nvidia|amd|cpu（别名 OURNOTES_GPU_MODE）    │
+# │      与 OURNOTES_MEMORY_PROFILE=low|standard（4–8GB 内存主机/NAS 用 low）   │
+# │   4. 零本地站点纯云端模式：paths.site / paths.siteFormat 留空或设置          │
+# │      assets.cloudOnly: true（OURNOTES_ASSETS_CLOUD_ONLY=true），自动在       │
+# │      paths.cache/cloud-site 按需拉取 bdon.moe 模型/背景/BGM                 │
+# └───────────────────────────────────────────────────────────────────────────┘
 #
-# 优先级：OURNOTES_* 环境变量 > config.yaml > 内置默认值。
+# 优先级：细粒度 OURNOTES_* 环境变量 > 组合预设 (OURNOTES_GPU_PROFILE / OURNOTES_MEMORY_PROFILE)
+#         > config.yaml (可用 OURNOTES_CONFIG / OURNOTES_CONFIG_PATH 指定自定义路径) > 内置默认值
 # 密钥只从环境变量读取；不要把 API Key 写进本文件。
 # 角色很多时，音色表放在 voices.yaml（格式见 voices.example.yaml），这里只写 voicesFile。
+# 运行 `npm run check` 检查配置、ffmpeg、Chrome、站点、音色；运行 `npm start` 启动服务。
 
 # ---------------------------------------------------------------------------
 # 服务监听
 # ---------------------------------------------------------------------------
 server:
   port: 9881                 # API 端口（env: OURNOTES_PORT）
-  host: 127.0.0.1            # 只在本机使用；要通过反向代理对外时改 0.0.0.0，并配置 security.apiKeyEnv
-  cors: false                # 只有配置了 corsOrigins 才返回 CORS 头
-  corsOrigins: []            # 可信来源白名单，例如 ["https://bot.example.org"]；不支持 *
+  host: 127.0.0.1            # 只在本机使用；要通过反向代理对外时改 0.0.0.0，并配置 security.apiKeyEnv（env: OURNOTES_HOST）
+  cors: false                # 只有配置了 corsOrigins 才返回 CORS 头（env: OURNOTES_SERVER_CORS）
+  corsOrigins: []            # 可信来源白名单，例如 ["https://bot.example.org"]；不支持 *（env: OURNOTES_CORS_ORIGINS）
 
 # ---------------------------------------------------------------------------
 # 密钥与访问控制
 # ---------------------------------------------------------------------------
 security:
   apiKeyEnv: OURNOTES_API_KEY     # 非空时，除 health 外的 API 需要 Authorization: Bearer <该环境变量的值>
-  allowPrivateServiceEndpoints: true
+  allowPrivateServiceEndpoints: true  # env: OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS
   # ^ LLM / TTS 是运维自己配置的服务地址。本地 GPT-SoVITS 通常需要 true；不使用内网服务时建议改 false。
   #   故事数据里的远程媒体等“调用方输入的 URL”永远走严格校验，不受此项影响。
 
@@ -45,6 +61,20 @@ paths:
   cache: cache               # TTS / 资源缓存（env: OURNOTES_CACHE）
 
 # ---------------------------------------------------------------------------
+# 云端资源隔离模式
+# ---------------------------------------------------------------------------
+assets:
+  cloudOnly: false           # true = 严格纯云端隔离模式：强制忽略本地 paths.site / paths.siteFormat，
+                             #        仅使用 <paths.cache>/cloud-site 按需拉取资源（env: OURNOTES_ASSETS_CLOUD_ONLY）
+
+# ---------------------------------------------------------------------------
+# 背景音乐总线（BGM）
+# ---------------------------------------------------------------------------
+bgm:
+  enabled: true              # 导出混音时是否混入 BGM（env: OURNOTES_BGM_ENABLED）
+  volume: 0.7                # BGM 总线增益 0.0 - 1.0（游戏官方默认 0.7；env: OURNOTES_BGM_VOLUME）
+
+# ---------------------------------------------------------------------------
 # 故事默认值
 # ---------------------------------------------------------------------------
 story:
@@ -57,11 +87,10 @@ story:
   maxLines: 120              # 最大台词条数
   maxOnStage: 3              # 同台人数：3 = 官方群像（far-left/center/far-right）；2 = 严格双人
   cast: []                   # 角色白名单（models.json 的 id 或 character）；留空自动选
-  # 角色卡目录：每个 *.md 一位角色。staged 管线只把入选角色的完整角色卡放进写台词那一轮。
-  personaDirs: []
-  # personaDirs:
-  #   - "D:/personas/mygo"
-  #   - "D:/personas/ave-mujica"
+  # 角色人格目录（*.md）：省略时默认自动加载仓库内置 personas（29 份 BanG Dream! Our Notes 非 PJSK 角色卡，含家团/梦限大/茉团/鸡狗 4 组）。
+  # 追加目录如 [personas, /path/to/custom] 可叠加并覆盖同名角色；设为 [] 或 OURNOTES_STORY_PERSONA_DIRS=none 可禁用。
+  # （env: OURNOTES_STORY_PERSONA_DIRS，逗号分隔；staged/hybrid 管线只把入选角色的完整角色卡放进写台词那一轮）
+  personaDirs: [personas]
   # 同名角色直接写在配置里也可以；与目录角色卡同名时覆盖其字段。
   personas: []
 
@@ -82,8 +111,15 @@ llm:
   concurrency: 2                        # 同时发往 LLM 的请求上限；超出的请求 FIFO 等待（env: OURNOTES_LLM_CONCURRENCY）
   repairRounds: 2            # 生成后自动修复的最大轮数
   # staged（默认）：选角 → 写台词（只带入选角色的完整角色卡）→ 写分镜/动作/BGM → 逐句配音导演。
+  # hybrid / agent：统一三段式上下文隔离 + 工具驱动流水线（Phase 1 只读探索 lookup_character / search_official_corpus / search_assets，
+  #   Phase 2 独立上下文写台词 + Linter + 人设 Critic，Phase 3 分镜/配音导演 + 局部演技导演终审；探索失败自动回退 staged）。
   # single：一次调用写完整剧本；角色提示词很短、想省调用次数时用。
   pipeline: staged
+  agentMaxSteps: 10          # agent 模式最大工具调用轮数（4~32）
+  polishDialogue: true       # staged：对白质量检查未通过时进行外科手术式润色
+  directorReview: false      # staged：分镜与配音导演后追加总导演终审与微调补丁
+  condenseDialogue: true     # staged：台词超长时自动精简到官方句数上限内
+  agentFallbackToStaged: true  # agent 模式超时/未产稿时自动回退到 staged 管线
   directorPlan: false        # 仅 single：先写分镜计划再写剧本
   voiceDirection: true       # staged：分镜后结合表情/动作/场景生成逐句语音演出方向
   translateForTts: true      # 台词语言与 TTS 语言不同时，先用 LLM 批量翻译
@@ -231,6 +267,8 @@ video:
   crf: 20                    # x264 CRF（越小越清晰）
   preset: veryfast
   encoder: auto              # auto | nvidia | amd | intel | libx264
+  codec: h264                # h264 | hevc
+  useRustExporter: true      # true = 优先使用 Rust NAPI/CLI 加速混音、抽帧管道与封装（env: OURNOTES_USE_RUST_EXPORTER=0 禁用）
   captureMode: auto          # auto | webcodecs | pipe（auto 仅在验证硬件编码快速可用时启用 WebCodecs，否则走 image2pipe）
   audioBitrate: 192k
   maxDurationSec: 600        # 单条视频最大游戏时长
