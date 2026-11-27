@@ -21,22 +21,29 @@
 ## 目录
 
 - `host/`：宿主源码（纯 ESM，Node 22+）
-- `host/ai/`：提示词（`prompt.js`、`staged.js`）、语义/关键词分类筛选（`catalogSelection.js`）、AI 剧本编写与自动修复
-- `host/story/`：站点目录与云端目录层（`cloudSite.js`、`cloudCatalogData.js`、`cloud-catalog.json`、`site-resources.yaml`、`siteFormat.js`）
+- `host/ai/`：提示词与三阶段管线（`prompt.js`、`staged.js`、`agentTools.js`、`storyWriter.js`）、结构化人设解析（`personaParser.js`、`personas.js`）、官方范例（`corpusExamples.js`）、演技/表情/口型校验与 Linter（`actingSemantics.js`、`officialLinter.js`、`dialogueLinter.js`、`validate.js`、`ttsText.js`）、语义目录筛选（`catalogSelection.js`）
+- `host/rag/`：自适应多维语义检索（`storyCorpus.js`、`retriever.js`、`embeddingClient.js`、`rerankClient.js`、`vectorIndex.js`）
+- `host/export/` & `native/ournotes-export-rs/`：Rust NAPI-RS / CLI 原生导出引擎（`ournotes-core`、`ournotes-audio`、`ournotes-encode`、`ournotes-bridge`、`ournotes-cli`、`ournotes-napi`）与分段协调器
+- `host/render/`：无头渲染页与流管线（`renderer.js`、`page.js`、`pageServer.js`、`gpuYuv420.js`、`rawFramePool.js`、`audioMix.js`、`ffmpeg.js`、`mp4Muxer.js`）
+- `host/story/`：站点目录、云端目录层与异步原子落盘（`cloudSite.js`、`fsAsync.js`、`cloudCatalogData.js`、`cloud-catalog.json`、`site-resources.yaml`、`siteFormat.js`）
+- `personas/`：仓库内置 **29 份** BanG Dream! Our Notes 非 PJSK 角色人设卡（`家团` / `梦限大` / `茉团` / `鸡狗`），省略 `story.personaDirs` 时自动发现
+- `scripts/init-config.mjs`：`npm run init-config`，交互式/非交互式 Easy Config 与 `.env` 生成向导
+- `Dockerfile`、`docker-compose.yml`、`docker-compose.intel.yml`、`docker-compose.nvidia.yml`、`docker/entrypoint.sh`、`.env.example`：生产级多阶段 Docker 与 GPU 编排
+- `scripts/stories/official-bench.mjs`、`scripts/stories/bench-corpus.mjs`：官方 `bdon.moe` 多团极简提示词还原与逐帧对照评测工具
 - `host/tools/build-cloud-catalog.mjs`：离线从 `assets.bdon.moe` 与 `storage.bdon.moe/moenotes` 采集并生成全量云端中文语义目录
 - `host/tools/fetch-story.mjs`：可选离线工具，下载一集公开剧情站点或按角色预下载模型到本地
 - `host/tools/render-story.mjs`：不经过 AI/TTS，直接把一集本地剧情渲染成 MP4
 - `host/tools/site-story.mjs`：把导演脚本编译到站点格式的剧情站点（`ournotes.story-manifest/2`）
 - `host/tools/ai-site-story.mjs`：让 AI 直接为站点格式写导演脚本、合成 TTS、物化缺失云端资产并编译
-- `host/tools/check.mjs`：`npm run check`，检查配置、站点模式、ffmpeg、Chrome、音色
+- `host/tools/check.mjs`：`npm run check`，检查配置、内置人设、站点模式、ffmpeg、Chrome、音色
 - `host/tools/tts-check.mjs`：`npm run tts:check`，列出音色并逐角色试音
 - 配套 AstrBot 插件（独立仓库）：[astrbot_plugin_ournotes_script](https://github.com/yonglanws/astrbot_plugin_ournotes_script)，提供 `/视频对话` 与 `/剧本生成`
 - `src/story/`、`src/live2d/`、`src/engine/`：剧情引擎、Live2D 运行时与渲染内核
 - `scripts/story-author.mjs`：命令行编写/校验/构建/预览分镜图
-- `config.example.yaml`：配置示例
+- `config.example.yaml`：配置示例（含 5 分钟极速配置区）
 - `voices.example.yaml`：角色音色表模板
 - [TTS 配置与试音](tts.md)：音色、权重、情绪、翻译、试音与常见问题
-- `host/tests/`：队列、AI、TTS、云端物化、混音、API、无头浏览器与真实站点测试
+- `host/tests/`：队列、AI、RAG、人设、Rust 导出、Easy Config、Docker 资源、TTS、云端物化、混音、API、无头浏览器与真实站点测试
 
 ## 前置条件与三种站点模式
 
@@ -185,18 +192,31 @@ npm run host:ai-site-story -- --site resources/site --base stories/10610.json --
 ## 安装与启动
 
 ```sh
-git clone https://github.com/empty-sekai/ournotes-player.git
-cd ournotes-player
+git clone https://github.com/yonglanws/ournotes-render.git
+cd ournotes-render
 npm install                       # 根目录一次安装；host 是 npm workspace
-cp config.example.yaml config.yaml
-# 按需编辑 config.yaml 中的 llm / tts（paths.site / paths.siteFormat 留空即可自动走云端运行时）
-npm run check                     # 配置、ffmpeg、Chrome、站点模式（cloud-auto）、音色
+npm run init-config               # 交互式生成 config.yaml 与 .env（也可手动 cp config.example.yaml config.yaml）
+npm run build:rust                # 可选：构建原生 Rust NAPI/CLI 导出引擎（缺省自动回退 JS/FFmpeg）
+npm run check                     # 配置、29 份内置人设、ffmpeg、Chrome、站点模式（cloud-auto / cloud-only）、音色
 npm start                         # API: http://127.0.0.1:9881
 ```
 
-`npm run check` 会一次列出所有配置问题和修复方向（包括拼错的配置项、缺失的站点/音色/密钥、不可用的
-ffmpeg/Chrome）；当 `paths.site` 与 `paths.siteFormat` 均为空时，会显示 `cloud-auto` 并报告通过。TTS 音色很多时，把 `tts.voicesFile` 指向 `voices.yaml`（模板见 `voices.example.yaml`），
-再用 `npm run tts:check` 试音；完整说明见 [TTS 配置与试音](tts.md)。
+`npm run check` 会一次列出所有配置问题、拼写建议与组合预设提示；当 `paths.site` 与 `paths.siteFormat` 均为空时显示 `cloud-auto`，设 `assets.cloudOnly: true`（`OURNOTES_ASSETS_CLOUD_ONLY=true`）时显示 `cloud-only`。TTS 音色很多时，把 `tts.voicesFile` 指向 `voices.yaml`（模板见 `voices.example.yaml`），再用 `npm run tts:check` 试音；完整说明见 [TTS 配置与试音](tts.md)。
+
+### Easy Config 预设与 Docker 生产部署
+
+- **组合预设环境变量**：`OURNOTES_GPU_PROFILE`（`auto | intel | nvidia | amd | cpu`，别名 `OURNOTES_GPU_MODE`）与 `OURNOTES_MEMORY_PROFILE`（`standard | low`，4–8GB 内存/NAS 推荐 `low`），优先级低于细粒度 `OURNOTES_*` 环境变量、高于 `config.yaml`。
+- **Docker 一键部署**：仓库提供多阶段 `Dockerfile`、`docker-compose.yml`、`docker-compose.intel.yml`、`docker-compose.nvidia.yml`、`docker/entrypoint.sh` 与 `.env.example`（已内置 Rust NAPI 导出引擎与 29 份 `personas/`，默认 `OURNOTES_ASSETS_CLOUD_ONLY=true` 纯环境变量启动，无需挂载 `config.yaml`）：
+
+```sh
+cp .env.example .env
+# 编辑 .env 中的 OURNOTES_LLM_API_KEY / OURNOTES_LLM_BASE_URL / OURNOTES_LLM_MODEL（国内构建可加 BUILD_MIRROR=cn）
+docker compose up -d --build
+# Intel GPU（QSV + VAAPI）：
+docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d --build
+# NVIDIA GPU（NVENC + Vulkan）：
+docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up -d --build
+```
 
 启动后：
 
@@ -313,7 +333,8 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
 | `language` | string | `ja` / `en` / `zh-Hant` / `zh-Hans` / `ko` |
 | `mode` | string | `story`（默认）或 `chat`；`chat` 始终走 single、目标时长最多 1.5 分钟，并在提示词里带上最近对话 |
 | `history` | array | `[{role, content}]`，最多读取最近 12 条；用于 chat 的选角与台词上下文 |
-| `pipeline` | string | `single` / `staged`，覆盖本次任务的 `llm.pipeline`；`chat` 模式强制 single |
+| `pipeline` | string | `single` / `staged` / `hybrid` / `agent`，覆盖本次任务的 `llm.pipeline`；`chat` 模式强制 `single` |
+| `directorReview` | boolean | 可选：覆盖 `llm.directorReview`（在分镜/配音导演后追加演技终审与微调补丁） |
 | `title` | string | 标题；留空由 AI 取 |
 | `targetMinutes` | number | 目标时长，默认 `story.targetMinutes` |
 | `maxLines` | number | 台词条数上限，默认 `story.maxLines` |
@@ -331,13 +352,17 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
 | --- | --- |
 | `paths.site` | 可选：nnnotes 产品站点目录（`nnnotes.product/1`）；留空且 `siteFormat` 也留空时自动启用云端运行时 |
 | `paths.siteFormat` | 可选：本地 bdon 站点格式目录（`ournotes.story-manifest/2`）；留空时自动在 `paths.cache/cloud-site` 初始化云端运行时并按需拉取资源 |
-| `paths.output` / `paths.cache` | 成片、故事 JSON、TTS 缓存与云端底座（`paths.cache/cloud-site`） |
+| `paths.output` / `paths.cache` | 成片、故事 JSON、TTS 缓存、RAG 向量缓存与云端底座（`paths.cache/cloud-site`） |
+| `assets.cloudOnly` | `true` = 严格纯云端隔离模式，强制忽略本地 `paths.site` / `paths.siteFormat`（env: `OURNOTES_ASSETS_CLOUD_ONLY`） |
+| `bgm.enabled` / `bgm.volume` | BGM 总线开关与增益 `0.0..1.0`（官方默认 `0.7`；env: `OURNOTES_BGM_ENABLED` / `OURNOTES_BGM_VOLUME`） |
 | `story.base` / `story.language` | 默认底本与语言；留空自动选择（云端模式默认种子底本 `10610`、语言 `zh-Hans`） |
 | `story.cast` | 提供给 AI 的角色白名单（模型 id 或 character） |
 | `story.maxOnStage` | 同台人数上限：3（默认，官方群像 `far-left/center/far-right` + `camera: near` 1.2×，近景仅单人 `close`）或 2（严格两人 `left/right` + `middle`，第三人换组进出） |
-| `story.personaDirs` | 角色卡目录：每个 `*.md` 一位角色，按文件名/标题/日文名/罗马音匹配模型；台词轮只带入选角色卡的核心段落（核心机制/语言与风格/角色档案/核心禁忌，其余聊天协议章节裁掉） |
+| `story.personaDirs` | 角色卡目录（默认自动发现仓库内置 `personas/` 共 29 份非 PJSK 角色卡；env: `OURNOTES_STORY_PERSONA_DIRS`，逗号分隔，`none` 或 `[]` 禁用；内置严格 `PJSK` 路径/软链隔离，支持结构化高权重注入与官方句长红线） |
 | `story.personas` | 单条人格覆盖；与目录里的角色卡同名时覆盖它 |
-| `llm.pipeline` | `staged`（默认：选角 → 台词 → 分镜三轮，角色提示词只进台词轮）或 `single`（一次写完整剧本；角色池大时先快速选角） |
+| `llm.pipeline` | `staged`（默认）、`hybrid` / `agent`（统一三阶段上下文隔离 + 工具驱动流水线，失败自动回退 `staged`；env: `OURNOTES_LLM_PIPELINE`）或 `single` |
+| `llm.agentMaxSteps` / `polishDialogue` / `directorReview` / `condenseDialogue` | Agent 工具轮次上限（env: `OURNOTES_LLM_AGENT_MAX_STEPS`）、对白润色开关、导演终审开关、过长台词精简开关 |
+| `llm.rag.*` | 自适应语义检索（默认 `qwen3-embedding-8b` + `qwen3-reranker-8b` 双阶段 RRF 重排 + 词法降级，索引官方剧情、演出分镜范例与内置人设） |
 | `llm.directorPlan` | 仅 `single`：先让 AI 写分镜计划再写完整剧本（默认关） |
 | `llm.reasoningEffort` | 可选思考强度 `minimal`/`low`/`medium`/`high`，作为 OpenAI 兼容的 `reasoning_effort` 发送；空 = 服务端默认 |
 | `llm.*` | OpenAI 兼容端点、模型、温度、重试；`apiKeyEnv` 只给环境变量名 |
@@ -348,10 +373,10 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
 | `tts.irodori` | Irodori 推理默认值（model / numSteps / cfg / chunking / seed / 默认 LoRA / caption / emotionLabels） |
 | `tts.required` | `true` = 任一句合成失败就让任务失败；`false`（默认）= 该句静音并写入 warnings |
 | `tts.emotion` | 情绪的标签、全局语速/温度预设；角色的情绪参考音频写在 `voices[].emotions` |
-| `video.*` | 分辨率、30fps、`captureMode`（`auto`/`webcodecs`/`pipe`）、JPEG 中间质量、CRF、编码器、音频码率、最大时长 |
-| `render.*` | Chrome 路径、GPU/软件渲染、Cubism Core、超时 |
+| `video.*` | 分辨率、30fps、`codec`（`h264`/`hevc`）、`useRustExporter`（默认 `true`，env: `OURNOTES_USE_RUST_EXPORTER`）、`captureMode`（`auto`/`webcodecs`/`pipe`）、CRF、编码器（`auto`/`nvidia`/`amd`/`intel`/`libx264`）、音频码率、最大时长 |
+| `render.*` | 预设（`standard` 1300×600 / `best` 1920×886）、Chrome 路径、GPU/软件渲染、Cubism Core、超时 |
 | `queue.*` | 并发、队列容量、任务超时、产物保留 |
-| `security.apiKeyEnv` | 非空时 API 需要 `Authorization: Bearer <env 值>`，未携带令牌访问 `/api/v1/health` 时省略内部路径与 `tts.baseUrl` |
+| `security.apiKeyEnv` / `allowPrivateServiceEndpoints` | 非空时 API 需要 `Authorization: Bearer <env 值>`；`allowPrivateServiceEndpoints`（env: `OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS`）控制是否允许内网/本机 LLM/RAG/TTS 端点 |
 | `server.cors` / `server.corsOrigins` | 打开 CORS 并给出精确来源白名单；不使用 `*` |
 | `server.rateLimitWindowMs` / `server.rateLimitMax` | 单 IP 滑动窗口限流（默认 `60000` ms 内最多 `60` 次，env: `OURNOTES_RATE_LIMIT_WINDOW_MS` / `OURNOTES_RATE_LIMIT_MAX`；`0` 关闭），作用于 `/generate`、`/render`、`/script/generate`，超限返回 HTTP 429 `rate_limited` + `Retry-After` 头 |
 
@@ -406,10 +431,11 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
    - 两种路径均将 `focus` 编译成 `Focus`（角色/站位/构图点），`track` 编译成 `Track`，`at: 0` 的 `actions` 编译成 Talk 前的
      `Motion`/`Expression`/`LookTarget`（按 `SIDE = { 1: "L", 3: "L", 5: "C", 7: "R", 9: "R" }` 解析方向后缀），台词中的
      `actions` 编译成 Talk 行的 `HostActions`，`fade`/`pause` 编译成 `FadeOut`/`FadeIn`/`Delay`。
-5. **逐帧渲染与音画管线重叠**：无头 Chrome 打开（或直接接管已预热的）页面，`StorySession` 以固定 1/30 秒步进，`auto: true` 自动推进；`scheduleSiteActions` 在按字数估算回退时长前剥离 `<[^>]*>` 富文本标签，`SiteRecordingAudio.decodeVoices` 以 6 并发预解码语音。页面上传 cue 优先按剧情命令引用顺序并在 `mapLimit(8)` 下与 `decodePool`（4 并发）重叠预解码；`captureMode: auto` 仅在验证硬件 WebCodecs 快速可用时直编 H.264（`StreamingMp4Muxer` 显式读取 `VideoColorSpace` 原型 getter 并在 MP4 `colr(nclx)` 保留 `fullRange`），否则通过 `image2pipe` 流式传 JPEG 帧给宿主 ffmpeg。**不按墙钟播放音频**，因此渲染速度不影响成片时间轴。
-6. **音频重建**：页面用自定义 `SilentAudio` 记录每次 `play/stop` 的游戏时间、cue、循环点、淡入淡出；
-   宿主复用 `decodePool` 已解码的 PCM 并用 ffmpeg 补齐剩余 cue，在 48 kHz 立体声时间轴上混合 BGM/SE/配音，写入 WAV。
-7. **编码**：`webcodecs` 路径若无音频则直接 `faststart` remux，有音频则流复制视频与 AAC 混流；`pipe` 路径由 ffmpeg `image2pipe` 按 `encoder`（NVENC / AMF / QSV / `libx264`）实时编码并合入 AAC 音轨，输出 `+faststart` MP4。
+5. **逐帧渲染与 Rust 原生导出管线**：无头 Chrome 打开（或直接接管已预热的）页面，`StorySession` 以固定 1/30 秒步进，`auto: true` 自动推进；`scheduleSiteActions` 在按字数估算回退时长前剥离 `<[^>]*>` 富文本标签，`SiteRecordingAudio.decodeVoices` 以 6 并发预解码语音。当 `video.useRustExporter` 开启且已编译 `native/ournotes-export-rs/`（NAPI-RS 或 CLI）时：
+   - 页面使用 `GpuYuv420Converter`（WebGL2 3-slot PBO RGBA→BT.709 `YUV420p`）与 `RawFramePipeSender` 缓冲池，经由本地鉴权二进制 WebSocket 桥（`ournotes-bridge`）零拷贝推帧，并对静态帧发送零负载 `KIND_REPEAT_FRAME` 复帧指令；
+   - `captureMode: auto` 在验证硬件 WebCodecs 快速可用时直编 H.264/HEVC（`StreamingMp4Muxer` 保留 `colr(nclx)` BT.709 色彩信息），否则走 Rust `PipeSession` / ffmpeg 管道。**不按墙钟播放音频**，渲染速度不影响成片时间轴。
+6. **音频重建**：页面用自定义 `SilentAudio` 记录每次 `play/stop` 的游戏时间、cue、循环点、淡入淡出；优先通过 Rust `ournotes-audio`（Symphonia 解码 + CRI Ducking 与口型包络 + `bgm.volume` 增益）在 48 kHz 立体声时间轴混合输出 WAV，不可用时无缝回退至 JS `audioMix.js` + ffmpeg。
+7. **编码与封装**：支持 H.264 与 HEVC（`video.codec: h264 | hevc`）及 Intel QSV（`-low_power 1`）/ NVENC / AMF / `libx264` / `libx265`，并通过 `ournotes-encode` 保留 BT.709 VUI 比特流封装 `+faststart` MP4。
 
 ### 为什么是 30 fps
 
@@ -442,9 +468,18 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
 
 ```sh
 npm test                     # 引擎/剧情/Live2D/导演脚本单元测试
-npm run test:host            # 队列/AI/TTS/混音/API/浏览器冒烟
-npm run test:stories         # 官方语料/固定场景 AI 质量门；缺语料或报告时逐项 skip
+npm run test:host            # 队列/AI/RAG/人设/Rust导出/Easy Config/Docker/TTS/混音/API/浏览器冒烟
+npm run test:stories         # 官方语料/固定场景 AI 质量门/多团对比基准；缺外部语料时逐项 skip
+npm run test:rust            # Rust 原生导出工作区单元测试（core/audio/encode/bridge/napi）
+npm run lint                 # ESLint 检查
 OURNOTES_SKIP_BROWSER=1 npm run test:host   # 没有 Chrome 的机器
+```
+
+多团官方剧本极简提示词还原与逐帧对比基准（`scripts/stories/official-bench.mjs`）：
+
+```sh
+node scripts/stories/official-bench.mjs --mode baseline
+node scripts/stories/official-bench.mjs --mode eval --pipeline hybrid --render --render-limit 2
 ```
 
 浏览器冒烟测试会启动一次真实的 headless Chrome，画 10 帧并编码 MP4，不需要游戏站点。
