@@ -8,11 +8,12 @@ const MAIN_BAND_ORDER = ["MyGO!!!!!", "Ave Mujica", "梦限大", "家团", "茉�
 // Expand natural Chinese story prompts into domain search tokens for stages, BGM and SE.
 const SEMANTIC_EXPANSIONS = [
   [/咖啡|甜点|蛋糕|喝茶|饮料|奶茶|点单|下午茶/, ["咖啡", "餐厅", "餐饮", "饮品", "水杯", "cafe", "tea"]],
-  [/餐厅|吃饭|聚餐|吃面|拉面|寿司|便当|厨房|做饭|料理/, ["餐厅", "餐饮", "食堂", "拉面", "寿司", "厨房", "餐饮", "餐具"]],
+  [/餐厅|吃饭|聚餐|吃面|拉面|寿司|便当|厨房|做饭|料理|煮饭|淘米|洗菜/, ["餐厅", "餐饮", "食堂", "拉面", "寿司", "厨房", "居家", "宿舍", "料理", "餐具"]],
   [/排练|练习|合奏|乐队|试音|新曲|作曲|写歌|吉他|贝斯|鼓|键盘/, ["排练", "录音", "车库", "音乐室", "舞台", "乐器", "吉他", "贝斯", "鼓", "钢琴"]],
   [/live|演出|舞台|演唱会|观众|安可|后台|化妆间|休息室/, ["Live", "舞台", "休息室", "候场", "后台", "掌声", "欢呼"]],
   [/学校|校园|上课|放学|课间|教室|天台|操场|图书馆|走廊|换鞋/, ["学园", "学院", "教室", "学校", "天台", "操场", "走廊", "换鞋", "钟声"]],
-  [/家|卧室|房间|宿舍|客厅|睡|起床|做梦|宅|打游戏|直播/, ["房间", "卧室", "客厅", "宿舍", "居家", "门", "电脑", "键盘"]],
+  [/家|卧室|房间|宿舍|客厅|睡|起床|做梦|宅|打游戏|直播|玄关|起居室|院子|洗衣/, ["房间", "卧室", "客厅", "宿舍", "居家", "玄关", "厨房", "门", "电脑", "键盘"]],
+  [/入口|大厅|大堂|门口|门厅|走廊|通道/, ["入口大厅", "大厅", "入口", "走廊", "公共空间"]],
   [/夜|晚上|深夜|夜谈|夜路|星星|星空|回家|路灯/, ["夜晚", "星空", "夜空", "夜谈", "回家", "路灯"]],
   [/夕阳|黄昏|傍晚|日落|晚霞/, ["黄昏", "傍晚", "夕阳", "晚霞"]],
   [/海|海边|海岸|沙滩|港口|船|游轮/, ["海", "海岸", "港口", "游轮", "风", "浪"]],
@@ -21,7 +22,7 @@ const SEMANTIC_EXPANSIONS = [
   [/搞笑|喜剧|吐槽|闹腾|尴尬|吃惊|吓一跳|跑|追/, ["搞笑", "喜剧", "闹腾", "集中线", "惊", "跑", "撞", "滑稽"]],
   [/回忆|过去|童年|初中|往事|失落|难过|哭|道歉|安慰/, ["回忆", "过去", "怀旧", "忧郁", "温柔", "安静", "闪回"]],
   [/紧张|悬疑|吵架|冲突|害怕|担心|焦虑/, ["紧张", "不安", "压迫", "暗角", "心跳", "悬疑"]],
-  [/购物|逛街|商店|买|秋叶原|街道|公园|车站|电车/, ["商店", "商店街", "秋叶原", "公园", "车站", "电车", "街"]],
+  [/购物|逛街|商店|买|秋叶原|街道|公园|车站|电车|商场|卖场|电器|百货|超市/, ["购物中心", "购物", "商场", "卖场", "商店", "商店街", "秋叶原", "公园", "车站", "电车", "街"]],
 ];
 
 export const extractQueryTokens = ({ prompt = "", event = "", tone = "", logline = "", dialogue = null } = {}) => {
@@ -120,8 +121,9 @@ const stageCategoryOf = (s) => {
   if (/Live House|LiveHouse|Nest|舞台|剧场|排练|录音|车库|试音/.test(hay)) return "Live 与排练";
   if (/学园|学院|教室|学校|校门|天台|操场|走廊|换鞋|社团/.test(hay)) return "校园与社团";
   if (/咖啡|餐厅|食堂|拉面|寿司|餐饮/.test(hay)) return "餐饮与聚会";
-  if (/房间|卧室|客厅|宿舍|居家|别墅|洋馆|古堡|厨房/.test(hay)) return "居家与室内";
-  if (/街头|街道|车站|站台|公园|商店街|海|港口|天桥|停车场|广场|道路/.test(hay)) return "街道与户外";
+  if (/房间|卧室|客厅|宿舍|居家|别墅|洋馆|古堡|厨房|玄关|起居室|洗衣|院子/.test(hay)) return "居家与室内";
+  if (/街头|街道|车站|站台|公园|商店街|购物|商场|卖场|商店|海|港口|天桥|停车场|广场|道路/.test(hay)) return "街道与户外";
+  if (/入口大厅|大厅/.test(hay)) return "校园与社团";
   return "其他场景";
 };
 
@@ -133,46 +135,65 @@ export const selectPromptStages = (stages = [], {
 } = {}) => {
   const eligible = stages.filter((s) => s && s.kind !== "title");
   if (!eligible.length) return [];
-  const { tokens } = extractQueryTokens({ prompt: query });
+  const { text: qText, tokens } = extractQueryTokens({ prompt: query });
   const bandSet = new Set((castBands || []).filter(Boolean));
+  const specificPlaceTokens = ["厨房", "客厅", "玄关", "院子", "洗衣", "卧室", "房间", "天台", "教室", "走廊", "入口大厅", "咖啡厅", "购物中心", "商店街", "卖场", "公园", "车站", "Live House", "车库", "剧场", "海边", "海岸"];
 
   const scored = eligible.map((s, idx) => {
-    const hay = `${s.id} ${s.name || ""} ${s.caption || ""} ${(s.tags || []).join(" ")} ${s.description || ""} ${s.band || ""}`;
+    const nameStr = String(s.name || "");
+    const hay = `${s.id} ${nameStr} ${s.caption || ""} ${(s.tags || []).join(" ")} ${s.description || ""} ${s.band || ""}`;
     let score = matchScore(hay, tokens);
+    // Boost exact place/room words appearing in both query and stage name so specific prompts (e.g. 厨房 / 购物中心 / 入口大厅) win cleanly.
+    for (const noun of specificPlaceTokens) {
+      if (qText.includes(noun.toLowerCase()) && nameStr.toLowerCase().includes(noun.toLowerCase())) score += 16;
+    }
+    if (/ring/i.test(qText) && /ring/i.test(nameStr)) score += 8;
+    if (/peace/i.test(qText) && /peace/i.test(nameStr)) score += 10;
     if (s.band && bandSet.has(s.band)) score += 6;
     else if (s.kind === "shared") score += 3;
     if (baseIds.has(s.id)) score += 2;
     return { stage: s, cat: stageCategoryOf(s), score, idx };
   });
 
-  // Group into balanced buckets, sort each bucket by score desc then original index
+  // Top ~60% of slots go strictly to highest query-relevant stages so high-match rooms (e.g. 厨房, 购物中心) are never starved.
+  const sortedByScore = [...scored].sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  const picked = [];
+  const pickedIds = new Set();
+  const topRelevanceSlots = Math.max(4, Math.ceil(limit * 0.6));
+  for (const item of sortedByScore) {
+    if (picked.length >= topRelevanceSlots) break;
+    if (item.score <= 0) break;
+    picked.push(item.stage);
+    pickedIds.add(item.stage.id);
+  }
+
+  // Fill remaining slots with category-balanced diversity.
   const byCat = new Map();
   for (const item of scored) {
     if (!byCat.has(item.cat)) byCat.set(item.cat, []);
     byCat.get(item.cat).push(item);
   }
-  for (const list of byCat.values()) {
-    list.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
-  }
+  for (const list of byCat.values()) list.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
 
   const catOrder = ["Live 与排练", "校园与社团", "餐饮与聚会", "居家与室内", "街道与户外", "其他场景"];
-  const picked = [];
-  const pickedIds = new Set();
-  const perCatFloor = Math.max(4, Math.floor(limit / 6));
-
+  const perCatFloor = Math.max(1, Math.floor((limit - picked.length) / catOrder.length));
   for (const cat of catOrder) {
-    for (const item of (byCat.get(cat) || []).slice(0, perCatFloor)) {
-      if (picked.length < limit && !pickedIds.has(item.stage.id)) {
+    let addedCat = 0;
+    for (const item of (byCat.get(cat) || [])) {
+      if (picked.length >= limit || addedCat >= perCatFloor) break;
+      if (!pickedIds.has(item.stage.id)) {
         picked.push(item.stage);
         pickedIds.add(item.stage.id);
+        addedCat++;
       }
     }
   }
-  const rest = scored.filter((x) => !pickedIds.has(x.stage.id)).sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
-  for (const item of rest) {
+  for (const item of sortedByScore) {
     if (picked.length >= limit) break;
-    picked.push(item.stage);
-    pickedIds.add(item.stage.id);
+    if (!pickedIds.has(item.stage.id)) {
+      picked.push(item.stage);
+      pickedIds.add(item.stage.id);
+    }
   }
   return picked;
 };

@@ -236,3 +236,17 @@ test("buildDialoguePolishMessages carries the user prompt, persona voice baselin
   assert.match(text, /l2 \[上下文/);
   assert.match(messages[0].content, /外科手术式改写/);
 });
+
+test("lintDialogue detects ellipsis overuse when a speaker starts most lines with ……", () => {
+  const report = lintDialogue({
+    lines: [
+      { id: "l1", say: "mutsumi", text: "……嗯。" },
+      { id: "l2", say: "mutsumi", text: "……还好。" },
+      { id: "l3", say: "mutsumi", text: "……小黄瓜。" },
+      { id: "l4", say: "mutsumi", text: "……大概吧。" },
+      { id: "l5", say: "mutsumi", text: "今天的谱子。" },
+      { id: "l6", say: "mutsumi", text: "……没关系。" },
+    ],
+  });
+  assert.ok(report.issues.some((i) => i.code === "ellipsisOveruse"));
+});

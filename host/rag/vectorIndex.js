@@ -165,11 +165,73 @@ export class Sq8VectorStore {
 
   get dir() {
     if (!this.cacheDir) return "";
-    return path.join(this.cacheDir, cacheSubdirName({ domain: this.domain, model: this.model, dims: this.dims }));
+    if (this.dims > 0) {
+      return path.join(this.cacheDir, cacheSubdirName({ domain: this.domain, model: this.model, dims: this.dims }));
+    }
+    const baseSlug = cacheSubdirName({ domain: this.domain, model: this.model, dims: 0 });
+    if (fs.existsSync(this.cacheDir)) {
+      try {
+        const prefix = `${baseSlug}-`;
+        const candidates = fs
+          .readdirSync(this.cacheDir)
+          .map((name) => {
+            if (!name.startsWith(prefix)) return null;
+            const m = /^(\d+)d$/.exec(name.slice(prefix.length));
+            return m ? { name, dims: Number(m[1]) } : null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => a.dims - b.dims);
+        if (candidates.length > 0) {
+          return path.join(this.cacheDir, candidates[candidates.length - 1].name);
+        }
+      } catch { /* ignore unreadable cache root */ }
+    }
+    return path.join(this.cacheDir, baseSlug);
   }
 
   get size() {
     return this._hashes.length;
+  }
+
+  stats() {
+    return {
+      size: this._hashes.length,
+      dims: this.dims,
+      model: this.model,
+      domain: this.domain,
+      dir: this.dir,
+    };
+  }
+
+  prune(validHashes) {
+    if (this._hashes.length === 0) return 0;
+    const validSet = validHashes instanceof Set ? validHashes : new Set(validHashes || []);
+    let staleCount = 0;
+    for (const h of this._hashes) {
+      if (!validSet.has(h)) staleCount += 1;
+    }
+    if (staleCount === 0) return 0;
+
+    const nextHashes = [];
+    const nextMap = new Map();
+    const nextScales = [];
+    const nextRows = [];
+    for (let i = 0; i < this._hashes.length; i++) {
+      const h = this._hashes[i];
+      if (!validSet.has(h)) continue;
+      const row = this._rows[i];
+      if (!row) continue;
+      nextMap.set(h, nextHashes.length);
+      nextHashes.push(h);
+      nextScales.push(this._scales[i]);
+      nextRows.push(row);
+    }
+    this._hashes = nextHashes;
+    this._hashToRow = nextMap;
+    this._scales = nextScales;
+    this._rows = nextRows;
+    this._dirty = true;
+    return staleCount;
   }
 
   has(chunkHash) {
@@ -241,7 +303,8 @@ export class Sq8VectorStore {
   }
 
   save() {
-    if (!this._dirty || !this.dir || !this.dims || !this._hashes.length) return false;
+    if (!this._dirty || !this.dir || !this.dims) return false;
+    if (this._hashes.length === 0 && !fs.existsSync(this.dir)) return false;
     const count = this._hashes.length;
     const flat = new Int8Array(count * this.dims);
     for (let i = 0; i < count; i++) {

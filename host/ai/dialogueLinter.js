@@ -4,6 +4,9 @@
 // lopsided two-hander scenes and templated sentence openers) so a conditional single-pass surgical
 // polish can rewrite only flagged lines without touching the rest of the script.
 
+import { hasSpokenStageDirectionLeak, hasZeroWidthChars } from "./ttsText.js";
+import { checkPersonaOoc, matchPersona } from "./personas.js";
+
 const THERAPY_CLICHE_PATTERNS = [
   /其实我一直想说/,
   /谢谢你总是这么温柔/,
@@ -26,6 +29,21 @@ const THERAPY_CLICHE_PATTERNS = [
   /彼此的?羁绊/,
   /成为更好的自己/,
   /珍惜这份/,
+];
+
+// AI customer-service / WeChat-article / meta-narrative phrasing explicitly banned in rewritten persona sheets.
+const AI_SLOP_PATTERNS = [
+  { re: /总的来说|综上所述|总而言之|归根结底/, label: "公众号/AI 总结腔" },
+  { re: /不得不说|值得一提的是/, label: "公众号点评过渡词" },
+  { re: /我(?:非常|完全)?理解你(?:此刻)?的(?:感受|心情|困扰|焦虑|痛苦)/, label: "AI 共情客服模板" },
+  { re: /很高兴为您(?:服务|解答)|请问还有什么我可以帮您/, label: "AI 客服礼貌模板" },
+  { re: /希望这能帮到你|希望能帮到您|祝您今天愉快/, label: "AI 客服收尾模板" },
+  { re: /(?:从以下|提供以下)(?:几|三)[个条](?:方面|建议|方案|维度)/, label: "AI 分点建议腔" },
+  { re: /这个问题很有(?:深度|探讨价值)|值得我们好好探讨/, label: "AI 访谈总结腔" },
+  { re: /作为(?:你的朋友，我觉得|一名.{1,10}(?:乐手|主唱|吉他手|鼓手|贝斯手|键盘手|高中生))/, label: "AI 元身份自述腔" },
+  { re: /每个人的经历都是宝贵的|人生总有低谷|学会接纳(?:真实|自己)的情绪/, label: "AI 心灵鸡汤腔" },
+  { re: /在数字世界陪伴你|身处不同的次元/, label: "AI 破壁元叙事模板" },
+  { re: /从心理学角度来看|这背后反映出/, label: "AI 论文分析腔" },
 ];
 
 const STAGE_DIRECTION_LEAK_PATTERNS = [
@@ -64,9 +82,15 @@ const visibleLen = (text) => [...String(text || "").replace(/\s+/g, "")].length;
 
 const HIGH_SEVERITY_CODES = new Set([
   "therapyCliche",
+  "aiSlopPhrasing",
   "stageDirectionLeak",
   "moralizingEnding",
   "addressMismatch",
+  "personaAddressOoc",
+  "personaFactOoc",
+  "personaTimelineOoc",
+  "personaClicheOoc",
+  "personaOoc",
 ]);
 
 /**
@@ -103,12 +127,16 @@ const leadingOpener = (text) => {
  * Deterministically lint a staged `dialogue` object (`{ lines: [{ id, say?, narrate?, text? }] }`).
  * Returns `{ ok, issueCount, issues, flaggedLineIds, shouldPolish }`.
  */
-export const lintDialogue = (dialogue, { plan = null } = {}) => {
+export const lintDialogue = (dialogue, { plan = null, personas = null, castWithPersonas = null } = {}) => {
   const lines = Array.isArray(dialogue?.lines) ? dialogue.lines : [];
   const sayLines = lines.filter((l) => l && l.say && typeof l.text === "string");
   const issues = [];
 
-  const push = (issue) => issues.push(issue);
+  const push = (issue) => issues.push(
+    HIGH_SEVERITY_CODES.has(issue?.code) && !issue.severity
+      ? { ...issue, severity: "high" }
+      : issue,
+  );
 
   // 1. Line-level checks: therapy-speak, stage-direction leaks, moralizing endings
   for (let i = 0; i < sayLines.length; i++) {
@@ -123,23 +151,45 @@ export const lintDialogue = (dialogue, { plan = null } = {}) => {
           lineId,
           index: i,
           speaker: line.say,
+          severity: "high",
           message: `台词出现 AI 说教/心理咨询腔（命中 ${re.source}），请改用具体物件、停顿或潜台词表达`,
         });
         break;
       }
     }
 
-    for (const re of STAGE_DIRECTION_LEAK_PATTERNS) {
-      if (re.test(text)) {
+    for (const rule of AI_SLOP_PATTERNS) {
+      if (rule.re.test(text)) {
         push({
-          code: "stageDirectionLeak",
+          code: "aiSlopPhrasing",
           lineId,
           index: i,
           speaker: line.say,
-          message: "台词中混入了括号动作或第三人称叙述，请删除动作描写，只保留说出口的话",
+          severity: "high",
+          message: `命中人设禁用的${rule.label}，请改为符合角色口语与年龄的真实对话`,
         });
         break;
       }
+    }
+
+    if (hasZeroWidthChars(text)) {
+      push({
+        code: "zeroWidthChars",
+        lineId,
+        index: i,
+        speaker: line.say,
+        message: "台词中混入了不可见零宽字符，请清理",
+      });
+    }
+
+    if (hasSpokenStageDirectionLeak(text) || STAGE_DIRECTION_LEAK_PATTERNS.some((re) => re.test(text))) {
+      push({
+        code: "stageDirectionLeak",
+        lineId,
+        index: i,
+        speaker: line.say,
+        message: "台词中混入了括号动作或第三人称叙述，请删除动作描写，只保留说出口的话",
+      });
     }
 
     if (i >= Math.max(0, sayLines.length - 2)) {
@@ -350,9 +400,95 @@ export const lintDialogue = (dialogue, { plan = null } = {}) => {
     }
   }
 
+  // 8b. Ellipsis opener overuse: one character starting nearly half their lines with `……`.
+  const bySpeaker = new Map();
+  for (let i = 0; i < sayLines.length; i++) {
+    const l = sayLines[i];
+    const list = bySpeaker.get(l.say) || [];
+    list.push({ line: l, index: i });
+    bySpeaker.set(l.say, list);
+  }
+  for (const [speaker, entries] of bySpeaker) {
+    if (entries.length < 6) continue;
+    const ellipsisHits = entries.filter((e) => /^(?:……|\.\.\.)/.test(String(e.line.text || "").trim()));
+    if (ellipsisHits.length / entries.length > 0.48) {
+      const sample = ellipsisHits[Math.floor(ellipsisHits.length / 2)];
+      push({
+        code: "ellipsisOveruse",
+        lineId: sample.line.id || `l${sample.index + 1}`,
+        index: sample.index,
+        speaker,
+        message: `${speaker} 有 ${ellipsisHits.length}/${entries.length} 句以「……」开头，过度依赖省略号；请改成具体的动作指代、简短提问或自然接话`,
+      });
+    }
+  }
+
+  // 8c. Overall dialogue verbosity check: Bandori scenes average 13~20 chars/line with punchy short turns.
+  if (sayLines.length >= 8) {
+    const totalChars = sayLines.reduce((sum, l) => sum + visibleLen(l.text), 0);
+    const avgChars = totalChars / sayLines.length;
+    const shortCount = sayLines.filter((l) => visibleLen(l.text) <= 7).length;
+    if (avgChars > 21.5) {
+      const longest = [...sayLines].sort((a, b) => visibleLen(b.text) - visibleLen(a.text))[0];
+      const idx = sayLines.indexOf(longest);
+      push({
+        code: "verboseCadence",
+        lineId: longest.id || `l${idx + 1}`,
+        index: idx,
+        speaker: longest.say,
+        message: `整体台词偏啰嗦（均长 ${avgChars.toFixed(1)} 字 > 21.5 字）；原作均长约 13~19 字，请精简冗长修饰并增加短回应`,
+      });
+    } else if (shortCount / sayLines.length < 0.08 && sayLines.length >= 14) {
+      const sample = sayLines[Math.floor(sayLines.length / 2)];
+      const idx = sayLines.indexOf(sample);
+      push({
+        code: "missingShortReactions",
+        lineId: sample.id || `l${idx + 1}`,
+        index: idx,
+        speaker: sample.say,
+        message: `缺少 2~7 字短反应句（当前 ${shortCount}/${sayLines.length}）；请穿插轻声停顿、反问或吐槽短句`,
+      });
+    }
+  }
+
+  // 9. Persona-grounded canon fact / timeline / addressing OOC checks.
+  // Pass scene/plan eraHint cleanly so full persona pools containing both high-school & JHS variants
+  // never falsely activate variant-only rules on the base character.
+  const eraHint = [
+    plan?.event || "",
+    plan?.tone || "",
+    plan?.setting?.location || "",
+    ...(plan?.understanding?.explicitRequests || []),
+    ...(plan?.understanding?.canonHooks || []),
+  ].filter(Boolean).join(" ");
+  const resolvedCast = Array.isArray(castWithPersonas) && castWithPersonas.length
+    ? castWithPersonas
+    : (Array.isArray(plan?.cast) && Array.isArray(personas) && personas.length
+        ? plan.cast.map((c) => ({
+            ...c,
+            persona: c.persona || matchPersona(personas, {
+              id: c.model,
+              name: c.name,
+              character: c.character || c.name,
+            }, { eraHint }),
+          }))
+        : []);
+  if (resolvedCast.length) {
+    const oocIssues = checkPersonaOoc({ lines }, resolvedCast, { plan });
+    for (const ooc of oocIssues) {
+      if (!issues.some((x) => x.lineId === ooc.lineId && x.code === ooc.code)) {
+        issues.push(ooc);
+      }
+    }
+  }
+
   const flaggedLineIds = [...new Set(issues.map((x) => x.lineId).filter(Boolean))];
-  const hasHighSeverity = issues.some((x) => HIGH_SEVERITY_CODES.has(x.code));
-  const shouldPolish = hasHighSeverity || issues.length >= 2;
+  const hasHighSeverity = issues.some((x) => HIGH_SEVERITY_CODES.has(x.code) || x.severity === "high");
+  // Overall cadence metrics stay visible in `issues` / agent tools without double-counting
+  // `uniformCadence` into an extra staged `polish` LLM pass on synthetic/uniform drafts.
+  const ADVISORY_CADENCE_CODES = new Set(["verboseCadence", "missingShortReactions"]);
+  const nonAdvisoryCount = issues.filter((x) => !ADVISORY_CADENCE_CODES.has(x.code)).length;
+  const shouldPolish = hasHighSeverity || nonAdvisoryCount >= 2;
 
   return {
     ok: issues.length === 0,

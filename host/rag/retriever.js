@@ -1,14 +1,25 @@
 // Adaptive Multi-Facet Canon Retriever for BanG Dream! Our Notes (`domain: "ournotes"`):
-//   - Stage 1: Wide multi-channel recall (BM25+CJK+phrase top-64, cast/affinity boost, dense SQ8 top-64 / prefilter 160)
+//   - Stage 1: Wide multi-channel recall (BM25 + 2~6 char CJK exact phrase + coverage + cast/pair affinity + dense SQ8)
 //              fused via Reciprocal Rank Fusion (RRF k=60) -> top `candidatePool` (default 32)
-//   - Stage 2: `qwen3-reranker-8b` cross-encoder reranking & calibrated score fusion (graceful fallback on error)
+//   - Stage 2: `qwen3-reranker-8b` / `bge-reranker-v2-m3` cross-encoder reranking & calibrated score fusion (graceful fallback)
 //   - Stage 3: Adaptive variable-volume cutoff + ±1 adjacent-chunk context expansion + overlap-deduplicated merging
+//   - Facet discipline:
+//       * `cast` / `dialogue` / `polish`: canonPlot + dialogueVoice + bounded worldviewLore (never lets persona chunks
+//         displace full persona cards or pollute dialogue prompts with camera/motion logs)
+//       * `storyboard` / `directing` / `voice`: prioritizes `directingPrecedents` (official staging/camera/motion/SE/BGM)
 //   - Strict Ournotes-only domain isolation across chunks and disk caches
 import path from "node:path";
 import { normName } from "../tts/voices.js";
 import { EmbeddingClient } from "./embeddingClient.js";
 import { RerankClient } from "./rerankClient.js";
-import { WINDOW_LINES, computeCorpusFingerprint, loadOurnotesCorpus } from "./storyCorpus.js";
+import {
+  WINDOW_LINES,
+  computeCorpusFingerprint,
+  extractCanonicalEntityTokens,
+  loadOurnotesCorpus,
+  resolveBandLabel,
+  resolveCharKeysFromHint,
+} from "./storyCorpus.js";
 import {
   RAG_DOMAIN, Sq8VectorStore, cacheSubdirName, dotSq8, loadFullSq8Index, saveFullSq8Index,
 } from "./vectorIndex.js";
@@ -20,9 +31,11 @@ const RRF_K = 60;
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
+const CJK_PHRASE_RE = /[\u3040-\u30ff\u3400-\u9fff]{2,6}/gu;
 
 /**
- * Tokenize multilingual CJK + ASCII text into CJK character bigrams and lowercase ASCII word tokens.
+ * Tokenize multilingual CJK + ASCII text into CJK character bigrams, lowercase ASCII tokens,
+ * and cross-lingual BanG Dream! Our Notes canonical entity tokens (`char:sakiko`, `band:avemujica`, etc.).
  */
 export const tokenizeForLexical = (text) => {
   const src = String(text || "").toLowerCase();
@@ -45,6 +58,9 @@ export const tokenizeForLexical = (text) => {
     else flushRun();
   }
   flushRun();
+
+  const canonical = extractCanonicalEntityTokens(src);
+  for (const tok of canonical.tokens) tokens.push(tok);
   return tokens;
 };
 
@@ -67,7 +83,11 @@ class LexicalIndex {
     let totalLen = 0;
 
     for (let i = 0; i < chunks.length; i++) {
-      const toks = tokenizeForLexical(chunks[i].text);
+      const c = chunks[i];
+      const indexText = Array.isArray(c.chars) && c.chars.length
+        ? `${c.text}\n${c.chars.join(" ")}`
+        : c.text;
+      const toks = tokenizeForLexical(indexText);
       this.docLengths[i] = toks.length;
       totalLen += toks.length;
       const tf = new Map();
@@ -86,23 +106,35 @@ class LexicalIndex {
 
     const k1 = 1.2;
     const b = 0.75;
-    const phrases = queries.map((q) => String(q || "").trim().toLowerCase()).filter((q) => q.length >= 3);
+    const rawPhrases = queries.map((q) => String(q || "").trim().toLowerCase()).filter((q) => q.length >= 3);
+    const cjkPhrases = [...new Set(
+      queries.flatMap((q) => String(q || "").match(CJK_PHRASE_RE) ?? []),
+    )].slice(0, 12);
 
     for (let i = 0; i < this.docCount; i++) {
       const tf = this.docTfs[i];
       const dl = this.docLengths[i] || 1;
       let bm25 = 0;
+      let hits = 0;
       for (const tok of qTokens) {
         const f = tf.get(tok);
         if (!f) continue;
+        hits++;
         const df = this.df.get(tok) || 0;
         const idf = Math.log(1 + (this.docCount - df + 0.5) / (df + 0.5));
         bm25 += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + b * (dl / this.avgdl))));
       }
       if (bm25 > 0) {
-        let norm = bm25 / (bm25 + 2.5);
-        const lowerText = this.chunks[i].text.toLowerCase();
-        if (phrases.some((p) => lowerText.includes(p))) norm = Math.min(1, norm + 0.08);
+        const coverageBoost = (hits / qTokens.length) * 0.8;
+        let norm = (bm25 + coverageBoost) / (bm25 + coverageBoost + 2.5);
+        const text = this.chunks[i].text;
+        const lowerText = text.toLowerCase();
+        if (rawPhrases.some((p) => lowerText.includes(p))) norm = Math.min(1, norm + 0.08);
+        if (cjkPhrases.length) {
+          let phraseHits = 0;
+          for (const p of cjkPhrases) if (text.includes(p)) phraseHits++;
+          if (phraseHits > 0) norm = Math.min(1, norm + Math.min(0.14, phraseHits * 0.045));
+        }
         scores[i] = norm;
       }
     }
@@ -110,42 +142,93 @@ class LexicalIndex {
   }
 }
 
-const buildCastNameSet = (cast) => {
-  const out = new Set();
+const prepareCastMembers = (cast) => {
+  const out = [];
   for (const c of cast || []) {
     if (!c) continue;
-    const list = typeof c === "string" ? [c] : [c.name, c.fullName, ...(Array.isArray(c.aliases) ? c.aliases : [])];
-    for (const raw of list) {
-      const n = normName(raw);
-      if (n) out.add(n);
+    const rawNames = typeof c === "string"
+      ? [c]
+      : [c.name, c.fullName, c.character, c.key, ...(Array.isArray(c.aliases) ? c.aliases : [])];
+    const normNames = [...new Set(rawNames.map((r) => normName(r)).filter(Boolean))];
+    const charKeys = [...new Set(rawNames.flatMap((r) => resolveCharKeysFromHint(r)))];
+    if (normNames.length || charKeys.length) {
+      out.push({ normNames, charKeys });
     }
   }
   return out;
 };
 
-const charAffinityScore = (chunk, castNames, stage) => {
+const isDirectingStage = (stage) => stage === "storyboard" || stage === "directing" || stage === "voice";
+
+const computeRecencyFactor = (chunk) => {
+  if (!chunk || chunk.type === "persona") return 0;
+  if (typeof chunk.eventNum === "number" && Number.isFinite(chunk.eventNum) && chunk.eventNum > 0) {
+    // Normalize episode / advId into a gentle [0, 1] recency factor without dominating relevance.
+    return clamp(Math.log10(chunk.eventNum + 1) / 4.5, 0, 1);
+  }
+  return 0;
+};
+
+const charAffinityPrecomputed = (chunk, chunkHaystack, chunkCharKeys, preparedCast, stage) => {
   let score = 0;
-  if (castNames.size && Array.isArray(chunk.chars) && chunk.chars.length) {
-    let matches = 0;
-    for (const c of chunk.chars) {
-      const cn = normName(c);
-      if (!cn) continue;
-      for (const target of castNames) {
-        if (cn === target || (cn.length >= 2 && target.length >= 2 && (cn.includes(target) || target.includes(cn)))) {
-          matches++;
-          break;
+  let matchedCastCount = 0;
+  if (preparedCast.length > 0) {
+    for (const member of preparedCast) {
+      let hit = false;
+      for (const k of member.charKeys) {
+        if (chunkCharKeys.has(k)) { hit = true; break; }
+      }
+      if (!hit && chunkHaystack) {
+        for (const cn of member.normNames) {
+          if (cn.length >= 2 && chunkHaystack.includes(cn)) { hit = true; break; }
         }
       }
+      if (hit) matchedCastCount += 1;
     }
-    if (matches >= 2) score += 0.08;
-    else if (matches === 1) score += 0.04;
+    if (matchedCastCount >= 2) score += 0.11;
+    else if (matchedCastCount === 1) score += 0.04;
   }
   if (stage === "cast" && (chunk.sourceKind === "canon_story" || chunk.sourceKind === "worldview_lore")) {
     score += 0.05;
-  } else if (stage === "dialogue" && chunk.sourceKind === "dialogue_voice") {
-    score += 0.05;
+  } else if ((stage === "dialogue" || stage === "polish") && chunk.sourceKind === "dialogue_voice") {
+    score += 0.06;
+  } else if (isDirectingStage(stage) && chunk.sourceKind === "directing_precedent") {
+    score += 0.10;
   }
-  return Math.min(0.15, score);
+  return { charScore: Math.min(0.18, score), matchedCastCount };
+};
+
+const mergeSceneTexts = (aText, bText) => {
+  const curLines = String(aText || "").split("\n");
+  const nextLines = String(bText || "").split("\n");
+  const header = curLines[0] || "";
+  const curBody = curLines.slice(1);
+  const nextBody = nextLines[0]?.startsWith("[") ? nextLines.slice(1) : nextLines;
+  const tailSet = new Set(curBody.slice(-4));
+  const extra = nextBody.filter((l) => !tailSet.has(l));
+  return [header, ...curBody, ...extra].join("\n");
+};
+
+const getSectionQuotas = (stage, charBudget, maxChunks, wantDirecting) => {
+  if (isDirectingStage(stage) && wantDirecting) {
+    return [
+      { kind: "directing_precedent", charCap: Math.round(charBudget * 0.55), maxSlots: Math.max(2, Math.ceil(maxChunks * 0.55)) },
+      { kind: "canon_story", charCap: Math.round(charBudget * 0.25), maxSlots: Math.max(1, Math.ceil(maxChunks * 0.25)) },
+      { kind: "worldview_lore", charCap: Math.round(charBudget * 0.25), maxSlots: Math.max(1, Math.ceil(maxChunks * 0.25)) },
+    ];
+  }
+  if (stage === "cast") {
+    return [
+      { kind: "canon_story", charCap: Math.round(charBudget * 0.55), maxSlots: Math.max(2, Math.ceil(maxChunks * 0.55)) },
+      { kind: "worldview_lore", charCap: Math.round(charBudget * 0.30), maxSlots: Math.max(1, Math.ceil(maxChunks * 0.35)) },
+      { kind: "dialogue_voice", charCap: Math.round(charBudget * 0.20), maxSlots: Math.max(1, Math.ceil(maxChunks * 0.25)) },
+    ];
+  }
+  return [
+    { kind: "canon_story", charCap: Math.round(charBudget * 0.45), maxSlots: Math.max(2, Math.ceil(maxChunks * 0.45)) },
+    { kind: "dialogue_voice", charCap: Math.round(charBudget * 0.35), maxSlots: Math.max(2, Math.ceil(maxChunks * 0.40)) },
+    { kind: "worldview_lore", charCap: Math.round(charBudget * 0.25), maxSlots: Math.max(1, Math.ceil(maxChunks * 0.25)) },
+  ];
 };
 
 const mergeAdjacentChunks = (ranked, mergeGap = 4) => {
@@ -184,7 +267,15 @@ const mergeAdjacentChunks = (ranked, mergeGap = 4) => {
           const extraJp = nextJp.slice(1).filter((l) => !jpTail.has(l));
           cur.chunk.jpText = [...curJp, ...extraJp].join("\n");
         }
+        if (Array.isArray(cur.chunk.chars) || Array.isArray(next.chunk.chars)) {
+          cur.chunk.chars = [...new Set([...(cur.chunk.chars || []), ...(next.chunk.chars || [])])];
+        }
         cur.chunk.lineEnd = Math.max(cur.chunk.lineEnd, next.chunk.lineEnd);
+        if (next.score > cur.score || (cur.expanded && !next.expanded)) {
+          cur.chunk.id = next.chunk.id;
+          cur.chunk.sourceKind = next.chunk.sourceKind;
+          cur.expanded = Boolean(next.expanded);
+        }
         cur.score = Math.max(cur.score, next.score);
       } else {
         merged.push(cur);
@@ -200,36 +291,53 @@ const mergeAdjacentChunks = (ranked, mergeGap = 4) => {
 
 const formatPromptBlock = (sections, { stage = "dialogue" } = {}) => {
   const parts = [];
-  if (sections.canonPlot.length) {
+  if (sections.canonPlot?.length) {
     parts.push(
       "### 相关官方剧情与事件参考\n" +
       sections.canonPlot.map((x) => x.text).join("\n\n"),
     );
   }
-  if (sections.dialogueVoice.length && stage !== "cast") {
+  if (sections.dialogueVoice?.length && stage !== "cast") {
     parts.push(
       "### 角色口吻与互动对白样本\n" +
       sections.dialogueVoice.map((x) => x.text).join("\n\n"),
     );
   }
-  if (sections.worldviewLore.length) {
+  if (sections.worldviewLore?.length) {
     parts.push(
       "### 世界观与角色补充设定\n" +
       sections.worldviewLore.map((x) => x.text).join("\n\n"),
     );
   }
+  if (sections.directingPrecedents?.length && stage !== "cast") {
+    parts.push(
+      "### 官方分镜与演出范例（动作/表情/镜头/音效节奏参考）\n" +
+      sections.directingPrecedents.map((x) => x.text).join("\n\n"),
+    );
+  }
   if (!parts.length) return "";
-  const header = "## 官方剧情与设定参考（仅作事实、关系与口吻参考，严禁照抄原句或复述原剧情）";
+  const header = "## 官方剧情与设定参考（仅作事实、关系、口吻与演出节奏参考，严禁照抄原句或复述原剧情）";
   return `${header}\n${parts.join("\n\n")}`;
 };
 
-export const buildRetrievalQueries = ({ prompt = "", event = "", location = "", cast = [], retrievalQueries = null, outline = [] } = {}) => {
+export const buildRetrievalQueries = ({
+  prompt = "",
+  event = "",
+  location = "",
+  cast = [],
+  retrievalQueries = null,
+  outline = [],
+  stage = "dialogue",
+} = {}) => {
   const queries = [];
   const add = (q) => {
     const s = String(q || "").replace(/\s+/g, " ").trim();
     if (s && !queries.includes(s)) queries.push(s);
   };
-  if (retrievalQueries && typeof retrievalQueries === "object") {
+  if (Array.isArray(retrievalQueries)) {
+    for (const q of retrievalQueries) add(q);
+  } else if (retrievalQueries && typeof retrievalQueries === "object") {
+    if (isDirectingStage(stage)) add(retrievalQueries.directing);
     add(retrievalQueries.plot);
     add(retrievalQueries.voice);
     add(retrievalQueries.worldview);
@@ -237,10 +345,18 @@ export const buildRetrievalQueries = ({ prompt = "", event = "", location = "", 
   const plotQuery = [prompt, event].filter(Boolean).join(" ").trim();
   add(plotQuery);
   const castNames = (cast || []).map((c) => (typeof c === "string" ? c : c?.name || c?.fullName || "")).filter(Boolean);
-  if (castNames.length || location) {
+  if (castNames.length >= 2) {
+    add(`${castNames.join(" ")} ${location || ""} 互动`.trim());
+  } else if (castNames.length || location) {
     add([castNames.join(" "), location, Array.isArray(outline) && outline[0] ? outline[0] : ""].filter(Boolean).join(" "));
   }
-  return queries.slice(0, 4);
+  // Cross-lingual JP entity bridge query so CN prompts recall JP bdon.moe official episodes.
+  const entitySeed = [prompt, event, location, ...castNames].filter(Boolean).join(" ");
+  const extracted = extractCanonicalEntityTokens(entitySeed);
+  if (extracted.bridgeTerms.length > 0) {
+    add([...extracted.bridgeTerms.slice(0, 8), event, location].filter(Boolean).join(" "));
+  }
+  return queries.slice(0, 5);
 };
 
 const buildPrimaryRerankQuery = ({ prompt = "", event = "", cast = [], location = "" } = {}) => {
@@ -254,7 +370,7 @@ const buildPrimaryRerankQuery = ({ prompt = "", event = "", cast = [], location 
 };
 
 export class CanonRetriever {
-  constructor({ config = {}, chunks = [], embeddingClient = null, rerankClient = null, logger = console } = {}) {
+  constructor({ config = {}, chunks = [], embeddingClient = null, rerankClient = null, pruneStaleCache = undefined, logger = console } = {}) {
     this.config = config || {};
     this.domain = RAG_DOMAIN;
     this.adaptive = {
@@ -282,8 +398,260 @@ export class CanonRetriever {
     this.corpusFingerprint = computeCorpusFingerprint(this.chunks);
     this.lexical = new LexicalIndex(this.chunks);
     this._scenarioChunksMap = this._buildScenarioMap(this.chunks);
+    this._recencyFactors = new Float32Array(this.chunks.length);
+    this._chunkHaystacks = new Array(this.chunks.length);
+    this._chunkCharKeySets = new Array(this.chunks.length);
+
+    for (let i = 0; i < this.chunks.length; i++) {
+      const c = this.chunks[i];
+      this._recencyFactors[i] = computeRecencyFactor(c);
+      const hay = normName(`${(c.chars || []).join(" ")} ${c.story || ""} ${String(c.text || "").slice(0, 180)}`);
+      this._chunkHaystacks[i] = hay;
+      const keySet = new Set(Array.isArray(c.charKeys) ? c.charKeys : []);
+      for (const k of extractCanonicalEntityTokens(`${(c.chars || []).join(" ")} ${c.story || ""} ${String(c.text || "").slice(0, 180)}`).charKeys) {
+        keySet.add(k);
+      }
+      this._chunkCharKeySets[i] = keySet;
+    }
+
     this._store = null;
     this._fullIndex = null;
+    this._storyCatalogCache = null;
+    this._pruneStaleCache = pruneStaleCache;
+    if (this.config.cacheDir && this.chunks.length > 0 && pruneStaleCache !== false) {
+      const store = this._ensureStore();
+      if (store.size > 0) {
+        const validHashes = new Set(this.chunks.map((c) => c.chunkHash));
+        let overlap = 0;
+        for (const h of validHashes) if (store.has(h)) overlap += 1;
+        const isFullCorpus = pruneStaleCache === true ||
+          (this.chunks.length >= store.size * 0.7 && overlap >= store.size * 0.7);
+        if (isFullCorpus) {
+          const pruned = store.prune(validHashes);
+          if (pruned > 0) {
+            try { store.save(); } catch { /* non-fatal cache prune save error */ }
+          }
+        }
+      }
+    }
+  }
+
+  get chunkCount() {
+    return this.chunks.length;
+  }
+
+  /**
+   * Drill-down API: expand consecutive chunks around `aroundLine` for a given `scenarioId`.
+   */
+  expandScenarioContext(scenarioId, aroundLine = undefined, radiusChunks = 2) {
+    const list = this._scenarioChunksMap.get(String(scenarioId || ""));
+    if (!list || !list.length) return null;
+    const radius = Math.max(0, Math.floor(Number(radiusChunks) || 0));
+    let centerIdx = 0;
+    if (aroundLine !== undefined && Number.isFinite(Number(aroundLine))) {
+      const target = Number(aroundLine);
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const c = list[i];
+        if (target >= c.lineStart && target <= c.lineEnd) {
+          bestIdx = i;
+          break;
+        }
+        const dist = Math.min(Math.abs(target - c.lineStart), Math.abs(target - c.lineEnd));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      centerIdx = bestIdx;
+    }
+
+    const startIdx = Math.max(0, centerIdx - radius);
+    const endIdx = Math.min(list.length - 1, centerIdx + radius);
+    const slice = list.slice(startIdx, endIdx + 1);
+
+    let mergedText = slice[0].text;
+    for (let i = 1; i < slice.length; i++) {
+      mergedText = mergeSceneTexts(mergedText, slice[i].text);
+    }
+    const anchor = slice[0];
+    return {
+      scenarioId: anchor.scenarioId,
+      storyId: anchor.storyId,
+      story: anchor.story,
+      ...(anchor.ep ? { ep: anchor.ep } : {}),
+      ...(anchor.epTitle ? { epTitle: anchor.epTitle } : {}),
+      ...(anchor.unit ? { unit: anchor.unit } : {}),
+      ...(anchor.eventNum !== undefined ? { eventNum: anchor.eventNum } : {}),
+      ...(anchor.lang ? { lang: anchor.lang } : {}),
+      totalChunks: list.length,
+      windowStartIdx: startIdx,
+      windowEndIdx: endIdx,
+      lineStart: slice[0].lineStart,
+      lineEnd: slice[slice.length - 1].lineEnd,
+      text: mergedText,
+      chunks: slice,
+    };
+  }
+
+  _getStoryCatalog() {
+    if (this._storyCatalogCache) return this._storyCatalogCache;
+    const byStory = new Map();
+    for (const chunk of this.chunks) {
+      let item = byStory.get(chunk.storyId);
+      if (!item) {
+        item = {
+          storyId: chunk.storyId,
+          story: chunk.story,
+          type: chunk.type,
+          sourceKind: chunk.sourceKind,
+          ...(chunk.unit ? { unit: chunk.unit } : {}),
+          ...(chunk.eventNum !== undefined ? { eventNum: chunk.eventNum } : {}),
+          ...(chunk.lang ? { lang: chunk.lang } : {}),
+          _sourceKinds: new Set(chunk.sourceKind ? [chunk.sourceKind] : []),
+          _charSet: new Set(),
+          _scenarioMap: new Map(),
+        };
+        byStory.set(chunk.storyId, item);
+      } else {
+        if (!item.unit && chunk.unit) item.unit = chunk.unit;
+        if (item.eventNum === undefined && chunk.eventNum !== undefined) item.eventNum = chunk.eventNum;
+        if (chunk.sourceKind) item._sourceKinds.add(chunk.sourceKind);
+      }
+      for (const ch of chunk.chars || []) item._charSet.add(ch);
+      for (const ck of chunk.charKeys || []) item._charSet.add(ck);
+
+      const existingSc = item._scenarioMap.get(chunk.scenarioId);
+      if (existingSc) {
+        existingSc.chunkCount += 1;
+      } else {
+        item._scenarioMap.set(chunk.scenarioId, {
+          scenarioId: chunk.scenarioId,
+          ...(chunk.ep ? { ep: chunk.ep } : {}),
+          ...(chunk.epTitle ? { epTitle: chunk.epTitle } : {}),
+          chunkCount: 1,
+        });
+      }
+    }
+
+    const catalog = [];
+    for (const item of byStory.values()) {
+      const scenarios = [...item._scenarioMap.values()];
+      const storyChars = [...item._charSet];
+      const hay = [
+        item.story,
+        item.storyId,
+        item.unit || "",
+        ...storyChars,
+        ...scenarios.map((s) => `${s.scenarioId} ${s.epTitle || ""}`),
+      ].join(" ");
+      catalog.push({
+        storyId: item.storyId,
+        story: item.story,
+        type: item.type,
+        sourceKind: item.sourceKind,
+        ...(item.unit ? { unit: item.unit } : {}),
+        ...(item.eventNum !== undefined ? { eventNum: item.eventNum } : {}),
+        ...(item.lang ? { lang: item.lang } : {}),
+        chars: storyChars,
+        scenarios,
+        _sourceKinds: item._sourceKinds,
+        _hayLower: hay.toLowerCase(),
+        _hayTokens: new Set(tokenizeForLexical(hay)),
+      });
+    }
+    catalog.sort((a, b) => {
+      const recA = a.eventNum ?? 0;
+      const recB = b.eventNum ?? 0;
+      if (recB !== recA) return recB - recA;
+      return String(a.storyId).localeCompare(String(b.storyId));
+    });
+    this._storyCatalogCache = catalog;
+    return catalog;
+  }
+
+  /**
+   * Drill-down API: list indexed official Our Notes stories / lore entries with optional filtering.
+   */
+  listAvailableStories(filter = {}) {
+    const catalog = this._getStoryCatalog();
+    const queryText = String(filter?.query || "").trim();
+    const queryLower = queryText.toLowerCase();
+    const queryTokens = queryText ? [...new Set(tokenizeForLexical(queryText))] : null;
+    const filterUnit = filter?.unit || filter?.band
+      ? resolveBandLabel(filter.unit || filter.band) || String(filter.unit || filter.band).trim()
+      : "";
+    const limit = typeof filter?.limit === "number" && filter.limit > 0 ? Math.floor(filter.limit) : 50;
+
+    const results = [];
+    for (const item of catalog) {
+      if (filter?.sourceKind && !item._sourceKinds.has(filter.sourceKind)) continue;
+      if (filterUnit && item.unit !== filterUnit) continue;
+
+      if (queryText && queryTokens) {
+        const hit = item._hayLower.includes(queryLower) ||
+          queryTokens.some((t) => item._hayTokens.has(t));
+        if (!hit) continue;
+      }
+
+      const { _sourceKinds: _sk, _hayLower: _hl, _hayTokens: _ht, ...summary } = item;
+      results.push({
+        ...summary,
+        chars: [...summary.chars],
+        scenarios: summary.scenarios.map((sc) => ({ ...sc })),
+      });
+      if (results.length >= limit) break;
+    }
+
+    return results;
+  }
+
+  /**
+   * Structured retrieval entry point: standard adaptive retrieval + top-hit scenario context expansion
+   * + relevant available story catalog summary for agent Phase-1 exploration.
+   */
+  async searchStructured(req = {}, options = {}) {
+    const base = await this.retrieve(req);
+    const radius = options.expandContextRadius ?? 1;
+    const expandedContexts = [];
+    const seenScenarios = new Set();
+
+    const topScenarios = [
+      ...(base.sections.canonPlot || []),
+      ...(base.sections.dialogueVoice || []),
+      ...(base.sections.directingPrecedents || []),
+    ]
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3);
+
+    for (const ex of topScenarios) {
+      if (!ex.scenarioId || seenScenarios.has(ex.scenarioId)) continue;
+      const midLine = Number.isFinite(ex.lineStart) && Number.isFinite(ex.lineEnd)
+        ? Math.floor((ex.lineStart + ex.lineEnd) / 2)
+        : undefined;
+      const expanded = this.expandScenarioContext(ex.scenarioId, midLine, radius);
+      if (expanded) {
+        seenScenarios.add(ex.scenarioId);
+        expandedContexts.push(expanded);
+      }
+    }
+
+    const availableStories = options.includeAvailableStories === false
+      ? []
+      : this.listAvailableStories({
+          query: [
+            req.event,
+            ...(req.cast || []).map((c) => (typeof c === "string" ? c : c?.name || c?.fullName || "")),
+          ].filter(Boolean).join(" ") || req.prompt,
+          limit: options.storyCatalogLimit ?? 20,
+        });
+
+    return {
+      ...base,
+      expandedContexts,
+      availableStories,
+    };
   }
 
   _buildScenarioMap(chunks) {
@@ -409,6 +777,17 @@ export class CanonRetriever {
     };
   }
 
+  _isChunkAllowedForStage(chunk, { stage, wantDirecting }) {
+    if (chunk.sourceKind === "directing_precedent") {
+      return wantDirecting;
+    }
+    if (isDirectingStage(stage) && wantDirecting && chunk.sourceKind === "dialogue_voice") {
+      // Storyboard/directing stage focuses on directing precedents + worldview cues, not raw voice samples.
+      return false;
+    }
+    return true;
+  }
+
   async retrieve({
     prompt = "",
     stage = "dialogue",
@@ -417,11 +796,14 @@ export class CanonRetriever {
     outline = [],
     location = "",
     retrievalQueries = null,
+    includeDirecting = undefined,
+    maxCharBudget = undefined,
     signal = null,
   } = {}) {
     const startedAt = Date.now();
     const model = this.embeddingClient?.model || this.config.model || "qwen3-embedding-8b";
     const rerankModel = this.rerankClient?.model || this.config.rerank?.model || "qwen3-reranker-8b";
+    const wantDirecting = includeDirecting !== undefined ? Boolean(includeDirecting) : isDirectingStage(stage);
     const empty = (mode, queries = [], rerankMode = "disabled", rerankLatencyMs = 0) => ({
       domain: this.domain,
       mode,
@@ -437,7 +819,7 @@ export class CanonRetriever {
       charBudget: 0,
       topScore: 0,
       latencyMs: Date.now() - startedAt,
-      sections: { canonPlot: [], dialogueVoice: [], worldviewLore: [] },
+      sections: { canonPlot: [], dialogueVoice: [], worldviewLore: [], directingPrecedents: [] },
       promptBlock: "",
     });
 
@@ -445,14 +827,42 @@ export class CanonRetriever {
       return empty(this.enabled ? "lexical_fallback" : "disabled");
     }
 
-    const queries = buildRetrievalQueries({ prompt, event, location, cast, retrievalQueries, outline });
+    const throwIfAborted = (err) => {
+      if (!signal?.aborted) return;
+      if (err !== undefined) throw err;
+      const reason = signal.reason;
+      if (reason instanceof Error) throw reason;
+      const abortErr = new Error(typeof reason === "string" && reason ? reason : "The operation was aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    };
+    throwIfAborted();
+
+    const queries = buildRetrievalQueries({ prompt, event, location, cast, retrievalQueries, outline, stage });
     if (!queries.length) return empty("disabled");
 
-    const castNames = buildCastNameSet(cast);
+    const allowedIndices = [];
+    for (let i = 0; i < this.chunks.length; i++) {
+      if (this._isChunkAllowedForStage(this.chunks[i], { stage, wantDirecting })) {
+        allowedIndices.push(i);
+      }
+    }
+    if (!allowedIndices.length) return empty("lexical_fallback", queries);
+
+    const preparedCast = prepareCastMembers(cast);
     const lexScores = this.lexical.scoreAll(queries);
     const charScores = new Float32Array(this.chunks.length);
-    for (let i = 0; i < this.chunks.length; i++) {
-      charScores[i] = charAffinityScore(this.chunks[i], castNames, stage);
+    const matchedCastCounts = new Uint8Array(this.chunks.length);
+    for (const i of allowedIndices) {
+      const aff = charAffinityPrecomputed(
+        this.chunks[i],
+        this._chunkHaystacks[i],
+        this._chunkCharKeySets[i],
+        preparedCast,
+        stage,
+      );
+      charScores[i] = aff.charScore;
+      matchedCastCounts[i] = aff.matchedCastCount;
     }
 
     // ---- Stage 1: Wide Multi-Channel Recall + RRF (k=60) ---------------------------------------------------
@@ -463,51 +873,68 @@ export class CanonRetriever {
     if (this.embeddingClient?.available) {
       try {
         const qRes = await this.embeddingClient.embed(queries, { isQuery: true, signal });
+        throwIfAborted();
         const qVecs = qRes.vectors;
         const dims = qRes.dims;
         if (qVecs.length && dims > 0) {
           const full = this._tryLoadFullIndex(dims);
           let candidateIndices;
           if (full || this.chunks.length <= SMALL_CORPUS_THRESHOLD) {
-            candidateIndices = Array.from({ length: this.chunks.length }, (_, i) => i);
+            candidateIndices = allowedIndices;
           } else {
-            const pre = [];
-            for (let i = 0; i < this.chunks.length; i++) {
-              const s = 0.85 * lexScores[i] + 0.15 * charScores[i];
-              if (s > 0) pre.push({ i, s });
+            // Preserve ALL already-cached chunk vectors + incrementally embed top-M uncached candidates.
+            const store = this._ensureStore(dims);
+            const cachedIndices = [];
+            const uncachedScored = [];
+            for (const i of allowedIndices) {
+              if (store.has(this.chunks[i].chunkHash)) {
+                cachedIndices.push(i);
+              } else {
+                const preScore = 0.78 * lexScores[i] + 0.16 * charScores[i] + 0.06 * this._recencyFactors[i];
+                if (preScore > 0) uncachedScored.push({ i, s: preScore });
+              }
             }
-            pre.sort((a, b) => b.s - a.s);
-            candidateIndices = pre.slice(0, LARGE_CORPUS_PREFILTER_M).map((x) => x.i);
+            if (uncachedScored.length === 0) {
+              candidateIndices = cachedIndices;
+            } else {
+              uncachedScored.sort((a, b) => b.s - a.s);
+              const topUncached = uncachedScored.slice(0, LARGE_CORPUS_PREFILTER_M).map((x) => x.i);
+              candidateIndices = [...cachedIndices, ...topUncached];
+            }
           }
 
-          const store = full ? null : await this._ensureEmbeddingsForIndices(candidateIndices, signal);
-          denseAvailable = true;
-          const denseList = [];
-          for (const idx of candidateIndices) {
-            const chunk = this.chunks[idx];
-            let maxCos = -1;
-            let sumCos = 0;
-            let validCos = 0;
-            for (const qv of qVecs) {
-              const cos = full
-                ? dotSq8(qv, full.scales[idx], full.data, idx * dims, dims)
-                : store.dot(chunk.chunkHash, qv);
-              if (cos === null) continue;
-              if (cos > maxCos) maxCos = cos;
-              sumCos += cos;
-              validCos++;
+          if (candidateIndices.length > 0) {
+            const store = full ? null : await this._ensureEmbeddingsForIndices(candidateIndices, signal);
+            throwIfAborted();
+            denseAvailable = true;
+            const denseList = [];
+            for (const idx of candidateIndices) {
+              const chunk = this.chunks[idx];
+              let maxCos = -1;
+              let sumCos = 0;
+              let validCos = 0;
+              for (const qv of qVecs) {
+                const cos = full
+                  ? dotSq8(qv, full.scales[idx], full.data, idx * dims, dims)
+                  : store.dot(chunk.chunkHash, qv);
+                if (cos === null) continue;
+                if (cos > maxCos) maxCos = cos;
+                sumCos += cos;
+                validCos++;
+              }
+              const sDense = validCos ? clamp(0.75 * maxCos + 0.25 * (sumCos / validCos), 0, 1) : 0;
+              denseScores[idx] = sDense;
+              if (sDense > 0) denseList.push({ idx, s: sDense });
             }
-            const sDense = validCos ? clamp(0.75 * maxCos + 0.25 * (sumCos / validCos), 0, 1) : 0;
-            denseScores[idx] = sDense;
-            if (sDense > 0) denseList.push({ idx, s: sDense });
-          }
-          denseList.sort((a, b) => b.s - a.s);
-          for (let r = 0; r < Math.min(STAGE1_CHANNEL_TOP_K, denseList.length); r++) {
-            denseRank.set(denseList[r].idx, r + 1);
+            denseList.sort((a, b) => b.s - a.s);
+            for (let r = 0; r < Math.min(STAGE1_CHANNEL_TOP_K, denseList.length); r++) {
+              denseRank.set(denseList[r].idx, r + 1);
+            }
           }
         }
       } catch (e) {
-        if (signal?.aborted) throw signal.reason || e;
+        throwIfAborted(e);
+        if (e instanceof Error && e.name === "AbortError") throw e;
         if (!this.fallbackLexical) throw e;
         this.logger?.warn?.(`RAG embedding failed (${e.message}); falling back to lexical retrieval`);
       }
@@ -517,7 +944,7 @@ export class CanonRetriever {
 
     const lexList = [];
     const charList = [];
-    for (let i = 0; i < this.chunks.length; i++) {
+    for (const i of allowedIndices) {
       if (lexScores[i] > 0) lexList.push({ idx: i, s: lexScores[i] });
       if (charScores[i] > 0) charList.push({ idx: i, s: charScores[i] });
     }
@@ -530,7 +957,6 @@ export class CanonRetriever {
     for (let r = 0; r < Math.min(STAGE1_CHANNEL_TOP_K, charList.length); r++) charRank.set(charList[r].idx, r + 1);
 
     const poolIndices = new Set([...denseRank.keys(), ...lexRank.keys()]);
-    // Rescue cast-specific chunks if lexical/dense pool is sparse.
     if (poolIndices.size < this.candidatePool) {
       for (const idx of charRank.keys()) {
         if (lexScores[idx] > 0 || denseScores[idx] > 0) poolIndices.add(idx);
@@ -542,9 +968,10 @@ export class CanonRetriever {
       const rDense = denseRank.get(idx);
       const rLex = lexRank.get(idx);
       const rChar = charRank.get(idx);
-      const rrf = denseAvailable
-        ? (rDense ? 1.0 / (RRF_K + rDense) : 0) + (rLex ? 0.75 / (RRF_K + rLex) : 0) + (rChar ? 0.35 / (RRF_K + rChar) : 0)
+      const baseRrf = denseAvailable
+        ? (rDense ? 1.0 / (RRF_K + rDense) : 0) + (rLex ? 0.75 / (RRF_K + rLex) : 0) + (rChar ? 0.40 / (RRF_K + rChar) : 0)
         : (rLex ? 1.0 / (RRF_K + rLex) : 0) + (rChar ? 0.45 / (RRF_K + rChar) : 0);
+      const rrf = baseRrf + 0.002 * this._recencyFactors[idx];
       rrfCandidates.push({
         idx,
         chunk: this.chunks[idx],
@@ -555,9 +982,34 @@ export class CanonRetriever {
       });
     }
     rrfCandidates.sort((a, b) => b.rrf - a.rrf);
-    const stage2Pool = rrfCandidates.slice(0, this.candidatePool);
 
-    // ---- Stage 2: Cross-Encoder Reranking (`qwen3-reranker-8b`) & Calibrated Fusion ------------------------
+    // Reserve minority pool slots by sourceKind so canon_story cannot crowd out dialogue_voice / worldview_lore before rerank.
+    const stage2Set = new Set();
+    const reserveForKind = (kind, limit) => {
+      let count = 0;
+      for (const cand of rrfCandidates) {
+        if (count >= limit) break;
+        if (cand.chunk.sourceKind !== kind) continue;
+        if (cand.lex <= 0 && cand.dense <= 0 && cand.charScore < 0.12) continue;
+        stage2Set.add(cand);
+        count += 1;
+      }
+    };
+    const reserveCap = Math.max(1, Math.min(4, Math.floor(this.candidatePool / 6)));
+    if (wantDirecting && isDirectingStage(stage)) {
+      reserveForKind("directing_precedent", Math.min(8, Math.floor(this.candidatePool / 3)));
+      reserveForKind("worldview_lore", reserveCap);
+    } else {
+      reserveForKind("dialogue_voice", reserveCap);
+      reserveForKind("worldview_lore", reserveCap);
+    }
+    for (const cand of rrfCandidates) {
+      if (stage2Set.size >= this.candidatePool) break;
+      stage2Set.add(cand);
+    }
+    const stage2Pool = [...stage2Set];
+
+    // ---- Stage 2: Cross-Encoder Reranking & Calibrated Fusion ---------------------------------------------
     let rerankMode = this.rerankClient?.enabled ? "fallback" : "disabled";
     let rerankLatencyMs = 0;
     const rerankScoreByPoolIdx = new Map();
@@ -571,6 +1023,7 @@ export class CanonRetriever {
           topN: stage2Pool.length,
           signal,
         });
+        throwIfAborted();
         rerankLatencyMs = rrRes.latencyMs || 0;
         if (rrRes.results.length) {
           rerankMode = "reranked";
@@ -581,60 +1034,90 @@ export class CanonRetriever {
           }
         }
       } catch (e) {
-        if (signal?.aborted) throw signal.reason || e;
+        throwIfAborted(e);
+        if (e instanceof Error && e.name === "AbortError") throw e;
         rerankMode = "fallback";
         this.logger?.warn?.(`RAG rerank failed (${e.message}); falling back to Stage-1 fusion`);
       }
     }
 
     const mode = denseAvailable ? "hybrid" : "lexical_fallback";
-    const scored = stage2Pool.map((item, poolIdx) => {
-      const sRerank = rerankScoreByPoolIdx.get(poolIdx);
-      let fused;
-      if (rerankMode === "reranked" && sRerank !== undefined) {
-        fused = denseAvailable
-          ? 0.65 * sRerank + 0.20 * item.dense + 0.10 * item.lex + 0.05 * item.charScore
-          : 0.72 * sRerank + 0.20 * item.lex + 0.08 * item.charScore;
-      } else {
-        fused = denseAvailable
-          ? 0.72 * item.dense + 0.20 * item.lex + 0.08 * item.charScore
-          : 0.85 * item.lex + 0.15 * item.charScore;
-      }
-      return { chunk: item.chunk, score: fused, dense: item.dense, lex: item.lex };
-    });
-
-    // ---- Stage 3: Adaptive Variable-Volume Cutoff + ±1 Context Expansion + Merging -------------------------
     const ad = this.adaptive;
     const effectiveMinScore = (mode === "hybrid" || rerankMode === "reranked")
       ? ad.minScore
       : Math.min(ad.minScore, 0.35);
-    const aboveFloor = scored.filter((item) => item.score >= effectiveMinScore);
-    if (!aboveFloor.length) {
-      return { ...empty(mode, queries, rerankMode, rerankLatencyMs), candidateCount: scored.length };
-    }
-    aboveFloor.sort((a, b) => b.score - a.score);
+    const castHintCount = preparedCast.length;
 
-    const topScore = aboveFloor[0].score;
+    const scored = [];
+    for (let poolIdx = 0; poolIdx < stage2Pool.length; poolIdx++) {
+      const item = stage2Pool[poolIdx];
+      const sRerank = rerankScoreByPoolIdx.get(poolIdx);
+      let baseScore;
+      if (rerankMode === "reranked" && sRerank !== undefined) {
+        baseScore = denseAvailable
+          ? 0.65 * sRerank + 0.20 * item.dense + 0.10 * item.lex + 0.05 * item.charScore
+          : 0.72 * sRerank + 0.20 * item.lex + 0.08 * item.charScore;
+      } else {
+        baseScore = denseAvailable
+          ? 0.72 * item.dense + 0.20 * item.lex + 0.08 * item.charScore
+          : 0.85 * item.lex + 0.15 * item.charScore;
+      }
+      // Strictly gate on unweighted base relevance so unrelated queries never leak false positives.
+      if (baseScore < effectiveMinScore) continue;
+      const recencyBoost = item.chunk.sourceKind === "worldview_lore" ? 0 : 0.04 * this._recencyFactors[item.idx];
+      const cooccur = castHintCount >= 2 && matchedCastCounts[item.idx] >= 2
+        ? (matchedCastCounts[item.idx] >= 3 ? 0.08 : 0.05)
+        : 0;
+      const finalScore = Math.min(1.2, baseScore + recencyBoost + cooccur);
+      scored.push({
+        chunk: item.chunk,
+        score: finalScore,
+        dense: item.dense,
+        lex: item.lex,
+        charScore: item.charScore,
+        ...(sRerank !== undefined ? { rerankScore: sRerank } : {}),
+        ...(recencyBoost > 0 ? { recencyBoost } : {}),
+      });
+    }
+
+    // ---- Stage 3: Per-Kind Adaptive Cutoff + ±1 Context Expansion + Balanced Section Quotas ---------------
+    if (!scored.length) {
+      return { ...empty(mode, queries, rerankMode, rerankLatencyMs), candidateCount: stage2Pool.length };
+    }
+    scored.sort((a, b) => b.score - a.score);
+
+    const topScore = scored[0].score;
     const alpha = clamp((topScore - effectiveMinScore) / Math.max(0.05, ad.highScore - effectiveMinScore), 0, 1);
-    const nHigh = aboveFloor.filter((item) => item.score >= ad.highScore).length;
+    const nHigh = scored.filter((item) => item.score >= ad.highScore).length;
+    const effectiveMaxBudget = Math.min(
+      ad.maxCharBudget,
+      Number.isFinite(Number(maxCharBudget)) && Number(maxCharBudget) > 0 ? Number(maxCharBudget) : ad.maxCharBudget,
+    );
     let charBudget = clamp(
       Math.round(ad.softCharBudget * (0.45 + 0.55 * alpha) + Math.min(nHigh, 6) * 450),
-      600,
-      ad.maxCharBudget,
+      Math.min(600, effectiveMaxBudget),
+      effectiveMaxBudget,
     );
     if (stage === "cast") charBudget = Math.min(charBudget, 1500);
 
+    // Per-sourceKind adaptive cutoff so high-scoring plot hits don't cut off voice/lore/directing facets.
     const cut = [];
-    for (let i = 0; i < aboveFloor.length; i++) {
-      const item = aboveFloor[i];
-      if (i > 0 && item.score < topScore * ad.relativeDropRatio && cut.length >= ad.minChunks) break;
-      if (i >= 2 && item.score < ad.highScore && (aboveFloor[i - 1].score - item.score) >= ad.elbowDropDelta &&
-          cut.length >= ad.minChunks) {
-        break;
+    for (const kind of ["canon_story", "dialogue_voice", "worldview_lore", "directing_precedent"]) {
+      const group = scored.filter((item) => item.chunk.sourceKind === kind);
+      if (!group.length) continue;
+      const groupTop = group[0].score;
+      for (let i = 0; i < group.length; i++) {
+        const item = group[i];
+        if (i > 0 && item.score < groupTop * ad.relativeDropRatio && i >= ad.minChunks) break;
+        if (i >= 2 && item.score < ad.highScore && (group[i - 1].score - item.score) >= ad.elbowDropDelta &&
+            i >= ad.minChunks) {
+          break;
+        }
+        cut.push(item);
+        if (i + 1 >= ad.maxChunks) break;
       }
-      cut.push(item);
-      if (cut.length >= ad.maxChunks * 2) break;
     }
+    cut.sort((a, b) => b.score - a.score);
 
     const { items: expandedItems, expandedCount } = this._expandAdjacentNeighbors(cut, {
       topScore, charBudget, highScore: ad.highScore, mergeGap: ad.mergeAdjacentGap,
@@ -642,19 +1125,50 @@ export class CanonRetriever {
     const merged = mergeAdjacentChunks(expandedItems, ad.mergeAdjacentGap);
 
     const selected = [];
+    const selectedIds = new Set();
     const perStory = new Map();
+    let personaChunksCount = 0;
+    const maxPersonaChunks = stage === "dialogue" ? 2 : 4;
     let totalChars = 0;
-    for (const item of merged) {
-      if (selected.length >= ad.maxChunks) break;
+
+    const trySelect = (item) => {
+      if (selected.length >= ad.maxChunks) return false;
+      if (selectedIds.has(item.chunk.id)) return false;
+      if (item.chunk.type === "persona" && personaChunksCount >= maxPersonaChunks) return false;
       const sid = item.chunk.storyId || item.chunk.scenarioId || item.chunk.id;
       const usedCount = perStory.get(sid) || 0;
-      if (usedCount >= ad.maxPerStory) continue;
-      if (selected.some((prev) => bigramJaccard(prev.chunk.text, item.chunk.text) > 0.75)) continue;
+      if (usedCount >= ad.maxPerStory) return false;
+      if (selected.some((prev) => bigramJaccard(prev.chunk.text, item.chunk.text) > 0.75)) return false;
       const len = item.chunk.text.length;
-      if (selected.length > 0 && totalChars + len > charBudget) continue;
+      if (selected.length > 0 && totalChars + len > charBudget) return false;
       selected.push(item);
+      selectedIds.add(item.chunk.id);
       perStory.set(sid, usedCount + 1);
+      if (item.chunk.type === "persona") personaChunksCount++;
       totalChars += len;
+      return true;
+    };
+
+    // Pass 1: Balanced per-section quotas so no single facet starves the others.
+    const quotas = getSectionQuotas(stage, charBudget, ad.maxChunks, wantDirecting);
+    for (const q of quotas) {
+      let sectionChars = 0;
+      let sectionCount = 0;
+      const candidates = merged.filter((item) => item.chunk.sourceKind === q.kind);
+      for (const item of candidates) {
+        if (sectionCount >= q.maxSlots) break;
+        const len = item.chunk.text.length;
+        if (sectionCount > 0 && sectionChars + len > q.charCap) continue;
+        if (trySelect(item)) {
+          sectionChars += len;
+          sectionCount += 1;
+        }
+      }
+    }
+    // Pass 2: Backfill remaining budget by global score.
+    for (const item of merged) {
+      if (selected.length >= ad.maxChunks) break;
+      trySelect(item);
     }
 
     const toExcerpt = (item) => ({
@@ -662,17 +1176,30 @@ export class CanonRetriever {
       domain: this.domain,
       storyId: item.chunk.storyId,
       story: item.chunk.story,
+      ...(item.chunk.ep ? { ep: item.chunk.ep } : {}),
+      ...(item.chunk.epTitle ? { epTitle: item.chunk.epTitle } : {}),
+      scenarioId: item.chunk.scenarioId,
       sourceKind: item.chunk.sourceKind,
+      ...(item.chunk.unit ? { unit: item.chunk.unit } : {}),
+      ...(item.chunk.lang ? { lang: item.chunk.lang } : {}),
       chars: item.chunk.chars,
+      lineStart: item.chunk.lineStart,
+      lineEnd: item.chunk.lineEnd,
       score: Math.round(item.score * 1000) / 1000,
+      denseScore: Math.round((item.dense || 0) * 1000) / 1000,
+      lexicalScore: Math.round((item.lex || 0) * 1000) / 1000,
+      charScore: Math.round((item.charScore || 0) * 1000) / 1000,
+      ...(item.rerankScore !== undefined ? { rerankScore: Math.round(item.rerankScore * 1000) / 1000 } : {}),
+      ...(item.recencyBoost ? { recencyBoost: Math.round(item.recencyBoost * 1000) / 1000 } : {}),
       text: item.chunk.text,
       ...(item.chunk.jpText ? { jpText: item.chunk.jpText } : {}),
     });
 
-    const sections = { canonPlot: [], dialogueVoice: [], worldviewLore: [] };
+    const sections = { canonPlot: [], dialogueVoice: [], worldviewLore: [], directingPrecedents: [] };
     for (const item of selected) {
       const ex = toExcerpt(item);
-      if (ex.sourceKind === "worldview_lore") sections.worldviewLore.push(ex);
+      if (ex.sourceKind === "directing_precedent") sections.directingPrecedents.push(ex);
+      else if (ex.sourceKind === "worldview_lore") sections.worldviewLore.push(ex);
       else if (ex.sourceKind === "dialogue_voice") sections.dialogueVoice.push(ex);
       else sections.canonPlot.push(ex);
     }
@@ -687,7 +1214,7 @@ export class CanonRetriever {
       rerankLatencyMs,
       expandedCount,
       queries,
-      candidateCount: scored.length,
+      candidateCount: stage2Pool.length,
       selectedCount: selected.length,
       totalChars,
       charBudget,
@@ -696,6 +1223,22 @@ export class CanonRetriever {
       sections,
       promptBlock,
     };
+  }
+
+  /**
+   * Convenience helper for storyboard / director agents to retrieve official staging, camera,
+   * motion, expression, and BGM/SE precedents matching the scene & cast.
+   */
+  async retrieveDirectingPrecedents({ prompt = "", cast = [], location = "", tone = "", signal = null } = {}) {
+    return this.retrieve({
+      prompt,
+      event: tone,
+      stage: "storyboard",
+      cast,
+      location,
+      includeDirecting: true,
+      signal,
+    });
   }
 }
 
@@ -718,6 +1261,7 @@ export const createCanonRetriever = ({
         personas,
         useSiteStories: ragCfg.useSiteStories !== false,
         includePersonas: ragCfg.includePersonas !== false,
+        includeDirecting: ragCfg.includeDirecting !== false,
         language: ragCfg.language || "zh-Hans",
         logger,
       });

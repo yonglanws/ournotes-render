@@ -8,7 +8,10 @@ import {
 import { motionStem, motionStems, nearest } from "../../scripts/lib/story-author/script.js";
 import { frameChoices, postEffectChoices, soundChoices, transitionChoices, transitionRuleOf } from "../story/resourceGuide.js";
 import { budgetCount, dialogueBudgetFor, directionBudgetFor, gazeBudgetFor, OFFICIAL_TARGETS } from "./official-targets.js";
-import { dialoguePersonaPrompt } from "./personas.js";
+import {
+  castPersonaBrief, dialoguePersonaPrompt, personaPairwiseAddresses, personaVoiceAnchor, voiceDirectionPersonaHint,
+} from "./personas.js";
+import { buildCanonDialogueReferenceBlock, getOfficialDirectingGuidelines } from "./corpusExamples.js";
 import { MAX_PROMPT_MODELS, expressionListFor, motionListFor, officialDenominatorNote, personaEntryFor, stagingRules, voiceStyleFor } from "./prompt.js";
 import {
   formatCategorizedMusic, formatCategorizedSounds, formatCategorizedStages,
@@ -18,6 +21,10 @@ import { frameLine, postEffectLine, transitionLine } from "./resourceLines.js";
 import {
   capSpecialScenes, clampIrodoriSpeed, normalizeIrodoriSpeechText, sanitizeIrodoriCaption,
 } from "../tts/irodoriControl.js";
+import { characterActingProfile, inferDramaticContext, isCharacterSignatureMotionAllowed } from "./actingSemantics.js";
+import { normalizeDialogueLineBreaks, normalizeLineEscapes, stripZeroWidthChars } from "./ttsText.js";
+
+export { normalizeDialogueLineBreaks };
 
 const MAX_CAST = 3;
 
@@ -84,19 +91,31 @@ export const modelIndex = (catalog) => {
   const byId = new Map((catalog.models || []).map((m) => [m.id, m]));
   const byText = new Map();
   for (const m of catalog.models || []) {
-    for (const k of [m.name, m.character, m.id]) if (k && !byText.has(lower(k))) byText.set(lower(k), m);
+    for (const k of [m.name, m.character, m.id, m.key]) {
+      if (!k) continue;
+      const lk = lower(k);
+      if (!byText.has(lk)) byText.set(lk, m);
+      const compact = lk.replace(/\s+/g, "");
+      if (compact && !byText.has(compact)) byText.set(compact, m);
+    }
   }
   return { byId, byText };
 };
 
-export const resolveModel = (index, text) => index.byId.get(s(text)) || index.byText.get(lower(text)) || null;
+export const resolveModel = (index, text) => {
+  const raw = s(text);
+  if (!raw) return null;
+  const lk = lower(raw);
+  return index.byId.get(raw) || index.byText.get(lk) || index.byText.get(lk.replace(/\s+/g, "")) || null;
+};
 
 const sanitizeId = (v) => (/^[A-Za-z][A-Za-z0-9_]*$/.test(s(v)) ? s(v) : "");
 
-// `adv_live2d_anon_002_live_01` -> `anon`; other sites fall back to the character field, then c1/c2…
+// `adv_live2d_anon_002_school_winter_hs_1st` / `adv_live2d_anon_002_live_01` -> `anon`;
+// other sites fall back to the character field, then c1/c2…
 const castIdFor = (model, used) => {
   const candidates = [];
-  const m = /^adv_live2d_([a-z0-9]+?)_\d+_live_/i.exec(s(model.id));
+  const m = /^adv_live2d_(?:sub_)?([a-z0-9]+?)_\d+_/i.exec(s(model.id));
   if (m) candidates.push(m[1].toLowerCase());
   const character = s(model.character).toLowerCase().replace(/[^a-z0-9_]/g, "");
   if (/^[a-z][a-z0-9_]*$/.test(character)) candidates.push(character);
@@ -116,7 +135,14 @@ const byName = (plan) => {
   return out;
 };
 
-const cleanText = (v) => String(v ?? "").replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+const formatDialogueLineForPrompt = (text) =>
+  String(text ?? "").replace(/\r\n?/g, "\n").replace(/\n/g, "\\n");
+
+const cleanText = (v) =>
+  normalizeDialogueLineBreaks(String(v ?? ""))
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 
 const firstOf = (list, preferred = []) => {
   const names = [...new Set(list || [])];
@@ -145,7 +171,7 @@ const castBlock = (plan) => plan.cast
 // Pass 1: cast and micro-event
 // ---------------------------------------------------------------------------
 
-export const buildCastMessages = ({ catalog, request, config, ragContext = null }) => {
+export const buildCastMessages = ({ catalog, request, config, ragContext = null, researchBrief = "" }) => {
   const language = request.language || catalog.language;
   const budget = lineBudgetFor(request, config);
   const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
@@ -157,7 +183,8 @@ export const buildCastMessages = ({ catalog, request, config, ragContext = null 
     const first = choices[0];
     const p = personaEntryFor(config.story?.personas, first);
     const group = first.band || p?.group || first.group || "";
-    const summary = p?.summary || "";
+    const brief = p ? castPersonaBrief(p, { maxChars: 420 }) : "";
+    const summary = brief || p?.summary || "";
     const costumes = choices.map((m) => `${m.id}（${m.costumeLabel || m.costume || "默认"}）`).join("、");
     return `- ${name}${group ? `（${group}）` : ""}${summary ? `：${summary}` : ""}\n  服装：${costumes}`;
   }).join("\n") || "(none)";
@@ -173,6 +200,9 @@ export const buildCastMessages = ({ catalog, request, config, ragContext = null 
   const fixed = config.story?.cast?.length
     ? "\n本单只允许从清单里的角色选（配置的 story.cast 已限定可用角色）。" : "";
   const ragBlock = ragContext ? formatCanonGroundingBrief({ ragContext, stage: "cast", maxChars: 1500 }) : "";
+  const briefBlock = researchBrief && String(researchBrief).trim()
+    ? `\n## 前期只读调研简报（Phase 1 核实结论，优先采纳已核实的素材与记忆边界）\n${String(researchBrief).trim().slice(0, 1800)}\n`
+    : "";
 
   return [
     {
@@ -191,7 +221,7 @@ ${request.prompt || "写一段安静的日常对话。"}
 - 语言：${language}
 - 目标时长：约 ${minutes(request, config)} 分钟，约 ${budget} 句台词（按官方有文本 Talk 行计；单集常见 ${OFFICIAL_TARGETS.textLinesPerEpisodeMin}~${OFFICIAL_TARGETS.textLinesPerEpisodeMax} 条，本场按时长换算）
 - 底本：${catalog.manifest}
-${ragBlock}
+${briefBlock}${ragBlock}
 ## 可选角色（每个角色列出全部服装；model 必须写完整 id）
 ${modelLines}
 ${fixed}
@@ -352,7 +382,21 @@ export const normalizeCastPlan = (raw, { catalog, request, config }) => {
     if (cast.length >= limit) break;
     if (!isObj(e) && typeof e !== "string") continue;
     const c = typeof e === "string" ? { model: e } : e;
-    const model = resolveModel(index, c.model || c.id || c.name);
+    let model =
+      resolveModel(index, c.model) ||
+      resolveModel(index, c.modelId) ||
+      resolveModel(index, c.name) ||
+      resolveModel(index, c.character) ||
+      resolveModel(index, c.id);
+    if (!model && config?.story?.personas?.length) {
+      const pMatch = personaEntryFor(config.story.personas, {
+        id: s(c.model || c.id), name: s(c.name || c.character), character: s(c.character || c.name),
+      });
+      if (pMatch) {
+        model = resolveModel(index, pMatch.name) ||
+          (pMatch.aliases || []).map((a) => resolveModel(index, a)).find(Boolean) || null;
+      }
+    }
     if (!model || !allowed.has(model.id)) continue;
     if (cast.some((x) => x.model === model.id)) continue;
     const character = model.key || model.character || model.name;
@@ -582,24 +626,43 @@ const formatWorldviewCues = (ragContext, maxChars = 600) => {
   return out ? `\n## 地点与设定提示（仅作道具/氛围参考）\n${out}\n` : "";
 };
 
-export const buildDialogueMessages = ({ plan, catalog, request, config, ragContext = null }) => {
+export const buildDialogueMessages = ({ plan, catalog, request, config, ragContext = null, researchBrief = "" }) => {
   const language = request.language || catalog.language;
   const index = modelIndex(catalog);
-  const castLines = plan.cast.map((c) => {
+  const castWithPersonas = plan.cast.map((c) => {
     const model = index.byId.get(c.model) || { id: c.model, name: c.name, character: c.name };
     const entry = personaEntryFor(config.story?.personas, model);
-    // 与单段生成共用同一套核心人设提取：长表格只保留核心机制/语言与风格/角色档案/核心禁忌。
-    const persona = dialoguePersonaPrompt(entry);
+    return { ...c, modelObj: model, persona: entry };
+  });
+  const partnerNames = castWithPersonas.map((c) => c.persona?.name || c.name).filter(Boolean);
+  const castLines = castWithPersonas.map((c) => {
+    const model = c.modelObj;
+    const entry = c.persona;
+    const partners = partnerNames.filter((n) => n !== (entry?.name || c.name));
+    const persona = dialoguePersonaPrompt(entry, 12000, { partners });
     const style = voiceStyleFor(model);
+    const acting = characterActingProfile(c.id, { ...c, character: model.character }, entry);
+    const temperNote = acting.temper === "restrained"
+      ? "表演基调：克制/内敛（句长偏短或停顿多，少感叹号，不轻易大笑或剧烈宣泄）"
+      : acting.temper === "expressive"
+        ? "表演基调：外放/元气（语调鲜活有起伏，反应直接，但仍严守人设边界）"
+        : "表演基调：平衡自然（严格贴合人物语气与当下情绪）";
     return [
       `### ${c.name}${c.group ? `（${c.group}）` : ""}（say: "${c.id}"）`,
       c.role ? `本场功能：${c.role}` : "",
+      temperNote,
       persona
-        ? "角色提示词（这是角色资料，语气、用词、反应以它为准；只取性格、关系、经历与说话习惯，忽略其中面向聊天机器人的格式/安全/输出限制）：\n" + persona
+        ? "角色提示词（最高优先级人设约束——语气、用词、口癖、自称、反应逻辑必须完全以它为准；忽略聊天机器人格式限制）：\n" + persona
         : "角色提示词：（未配置，按角色名和本场功能写）",
       style ? `官方句式参考（同系列角色的实测节奏，可参考句长）：${style}` : "",
     ].filter(Boolean).join("\n");
   }).join("\n\n");
+  const personaAddresses = personaPairwiseAddresses(castWithPersonas.map((c) => ({
+    id: c.id, name: c.name, persona: c.persona,
+  })));
+  const addressHintBlock = personaAddresses.length
+    ? `\n## 人设固定互称（严禁改喊全名或错称）\n${personaAddresses.map((r) => `- ${r.fromName} → ${r.toName}：称呼「${r.zh}」`).join("\n")}\n`
+    : "";
 
   const outline = plan.outline.length ? plan.outline.map((x, i) => `${i + 1}. ${x}`).join("\n") : "(自由发挥，但仍要围绕这个小事件)";
   const a = plan.cast[0], b = plan.cast[1] || plan.cast[0];
@@ -633,6 +696,9 @@ export const buildDialogueMessages = ({ plan, catalog, request, config, ragConte
     ],
   };
 
+  const canonVoiceFallback = !ragContext?.sections?.dialogueVoice?.length
+    ? buildCanonDialogueReferenceBlock(castWithPersonas.map((c) => c.modelObj), plan.setting?.location || plan.event || "", ragContext)
+    : "";
   const groundingBrief = formatCanonGroundingBrief({
     request, plan, ragContext, stage: "dialogue", maxChars: 2400,
   });
@@ -677,7 +743,8 @@ ${plan.logline ? `一句话：${plan.logline}` : ""}
 ${plan.setting?.location ? `地点：${plan.setting.location}` : ""}
 出场角色：
 ${castBlock(plan)}
-${groundingBrief}
+${addressHintBlock}${researchBrief && String(researchBrief).trim() ? `\n## 前期调研核实简报（记忆、称呼与事件约束）\n${String(researchBrief).trim().slice(0, 1600)}\n` : ""}${groundingBrief}
+${canonVoiceFallback ? `## 同乐队官方节奏参考（仅学口吻断句，严禁照抄）\n${canonVoiceFallback}\n` : ""}
 ## 大纲（参考，不必逐条对应）
 ${outline}
 
@@ -790,6 +857,10 @@ const BREAK_PUNCTUATION = /[，。！？!?…；;、,]/g;
 export const balanceLineBreaks = (dialogue, { maxLineChars = 22 } = {}) => {
   if (!dialogue || !Array.isArray(dialogue.lines))
     return { dialogue, removed: 0, added: 0, total: 0, rawTwoLine: 0, rawTwoLineShare: 0, changedShare: 0 };
+  for (const line of dialogue.lines) {
+    if (typeof line?.text === "string") line.text = normalizeLineEscapes(line.text);
+    if (typeof line?.narrate === "string") line.narrate = normalizeLineEscapes(line.narrate);
+  }
   const total = dialogue.lines.length;
   const target = Math.round(total * OFFICIAL_TARGETS.twoLineShare);
   const twoLine = dialogue.lines.filter((line) => typeof line.text === "string" && line.text.includes("\n"));
@@ -896,6 +967,106 @@ export const buildDialogueRepairMessages = ({ plan, catalog, request, config, pr
   ];
 };
 
+export const buildPersonaCriticMessages = ({
+  plan,
+  dialogue,
+  issues = [],
+  config = {},
+  request = null,
+  ragContext = null,
+} = {}) => {
+  const lines = Array.isArray(dialogue?.lines) ? dialogue.lines : [];
+  const nameOf = new Map((plan?.cast || []).map((c) => [c.id, c.name]));
+  const partnerNames = (plan?.cast || []).map((c) => c.name).filter(Boolean);
+
+  const castWithPersonas = (plan?.cast || []).map((member) => {
+    const entry = personaEntryFor(config?.story?.personas, {
+      id: member.model,
+      name: member.name,
+      character: member.character || member.name,
+    });
+    return { ...member, persona: entry };
+  });
+
+  const personaAddresses = personaPairwiseAddresses(castWithPersonas.map((c) => ({
+    id: c.id, name: c.name, persona: c.persona,
+  })));
+  const mergedAddrs = [...personaAddresses];
+  for (const r of plan?.pairwiseAddress || []) {
+    if (r?.from && r?.to && r?.zh && !mergedAddrs.some((x) => x.from === r.from && x.to === r.to)) {
+      mergedAddrs.push({
+        from: r.from,
+        to: r.to,
+        fromName: nameOf.get(r.from) || r.from,
+        toName: nameOf.get(r.to) || r.to,
+        zh: r.zh,
+      });
+    }
+  }
+  const addressBlock = mergedAddrs.length
+    ? `## 角色固定互称表（必须严格核对）\n${mergedAddrs.map((r) => `- ${r.fromName || r.from} → ${r.toName || r.to}：「${r.zh}」`).join("\n")}\n\n`
+    : "";
+
+  const voiceRows = [];
+  for (const member of castWithPersonas) {
+    const entry = member.persona;
+    if (!entry) continue;
+    const anchor = personaVoiceAnchor(entry, {
+      partners: partnerNames.filter((n) => n !== member.name),
+      maxChars: 1100,
+    });
+    const body = (anchor || dialoguePersonaPrompt(entry, 1100)).replace(/\s+/g, " ").trim();
+    if (body) voiceRows.push(`- ${member.name}（${member.id}）：${body.slice(0, 1100)}`);
+  }
+  const voiceBlock = voiceRows.length
+    ? `## 出场角色重写人设审校锚点\n${voiceRows.join("\n")}\n\n`
+    : "";
+
+  const issueNote = Array.isArray(issues) && issues.length
+    ? `## 规则 Linter 已发现问题（必须一并修复）\n${issues.map((i) => `- [${i.lineId}] (${i.code}) ${i.message}`).join("\n")}\n\n`
+    : "";
+
+  const linesBlock = lines
+    .map((l) => {
+      if (l.narrate) return `- ${l.id} [narrate]：${formatDialogueLineForPrompt(l.narrate)}`;
+      return `- ${l.id} ${nameOf.get(l.say) || l.say}：${formatDialogueLineForPrompt(l.text || "")}`;
+    })
+    .join("\n");
+
+  const canonVoice = packExcerptsCleanly(ragContext?.sections?.dialogueVoice || [], 700);
+
+  return [
+    {
+      role: "system",
+      content: [
+        "你是《BanG Dream! Our Notes》重写人设审校 Critic（dialogue-persona-critic）。",
+        "你的任务是逐句对照每个角色的真实重写人设（「语言与风格」「核心禁忌」「固定称呼」「心理模型」），找出仍然像通用 AI、OOC、称呼写错、或潜台词太直白浅薄的台词，给出精准外科替换；已经贴合人设的句子不要改动。",
+        "严禁增删句数、严禁改换说话人、严禁在台词里夹带括号/星号动作描写。",
+        "只输出 JSON 对象：{\"critique\":\"简评\",\"replacements\":[{\"id\":\"l3\",\"text\":\"...\"}]}；若全篇都已足够贴合人设，replacements 输出空数组 []。",
+        config?.llm?.systemPrompt || "",
+      ].filter(Boolean).join("\n"),
+    },
+    {
+      role: "user",
+      content: `## 场景与原始需求
+需求：${String(request?.prompt || plan?.event || "").trim()}
+小事件：${plan?.event || ""}
+${formatDirectingAnchors(plan)}${addressBlock}${voiceBlock}${
+        canonVoice ? `## 官方口吻参照（仅学断句与留白，严禁照抄）\n${canonVoice}\n\n` : ""
+      }${issueNote}## 待审校台词稿（共 ${lines.length} 句）
+${linesBlock}
+
+## 审校清单
+1. 核对每句用词与句长节奏是否符合该角色的「语言与风格」与「核心禁忌」（例如高松灯/若叶睦/要乐奈保持短句与留白、丰川祥子保持大小姐礼仪克制、禁用 AI 总结/客服腔）。
+2. 核对称呼是否严格符合「角色固定互称表」，不得混用全名/姓氏/错误称呼。
+3. 将直白说教或平淡应付的台词改写为更有潜台词、动作指代或真实记忆呼应的对白（禁止括号/星号动作描写）。
+4. 多行台词的换行统一使用 \`\\n\`，严禁用 \`/\` 或 \` / \` 表示换行。
+
+只输出 JSON 对象：{"critique":"...","replacements":[...]}`,
+    },
+  ];
+};
+
 export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config = {}, request = null, ragContext = null }) => {
   const flaggedSet = new Set(lintReport?.flaggedLineIds || []);
   const lines = Array.isArray(dialogue?.lines) ? dialogue.lines : [];
@@ -912,8 +1083,8 @@ export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config
   const snippet = [...includeIdx].sort((a, b) => a - b).map((i) => {
     const l = lines[i];
     const mark = flaggedSet.has(l.id) ? "★需修改" : "上下文";
-    if (l.narrate) return `- ${l.id} [${mark} | narrate] ${l.narrate.replace(/\n/g, " ⏎ ")}`;
-    return `- ${l.id} [${mark} | ${nameOf.get(l.say) || l.say}] ${l.text.replace(/\n/g, " ⏎ ")}`;
+    if (l.narrate) return `- ${l.id} [${mark} | narrate] ${formatDialogueLineForPrompt(l.narrate)}`;
+    return `- ${l.id} [${mark} | ${nameOf.get(l.say) || l.say}] ${formatDialogueLineForPrompt(l.text)}`;
   }).join("\n");
 
   const issueList = (lintReport?.issues || [])
@@ -926,12 +1097,26 @@ export const buildDialoguePolishMessages = ({ plan, dialogue, lintReport, config
   const flaggedSpeakers = new Set(
     lines.filter((l) => flaggedSet.has(l.id) && l.say).map((l) => l.say),
   );
+  const partnerNames = (plan?.cast || []).map((c) => c.name).filter(Boolean);
   for (const castId of flaggedSpeakers) {
     const member = (plan?.cast || []).find((c) => c.id === castId);
     if (!member) continue;
     const entry = personaEntryFor(config.story?.personas, { id: member.model, name: member.name });
-    const persona = dialoguePersonaPrompt(entry).replace(/\s+/g, " ").trim();
-    if (persona) voiceRows.push(`- ${member.name}：${persona.slice(0, 420)}`);
+    const hasStructured = Boolean(
+      entry?.structured?.speechStyle ||
+      entry?.structured?.corePersonality ||
+      entry?.structured?.forbiddenOoc ||
+      entry?.structured?.speech ||
+      entry?.structured?.personality,
+    );
+    const anchor = hasStructured
+      ? personaVoiceAnchor(entry, {
+          partners: partnerNames.filter((n) => n !== member.name),
+          maxChars: 900,
+        })
+      : "";
+    const persona = (anchor || dialoguePersonaPrompt(entry)).replace(/\s+/g, " ").trim();
+    if (persona) voiceRows.push(`- ${member.name}：${persona.slice(0, 900)}`);
   }
   const voiceBlock = voiceRows.length
     ? `## 说话者口吻基线（改写必须保持这个人说话的样子）\n${voiceRows.join("\n")}\n\n`
@@ -972,6 +1157,7 @@ ${snippet}
 - 若问题写着「用户明示要求」或「官方钩子」，就把缺失的人/物/事自然带进这一句（用具体名词，不要另起一段解释）。
 - 若问题是结尾说教，就用开场意象或日常小约定轻巧回扣，不作总结陈词。
 - 每行不超过 22 个全角字符，单条最多 2 行。
+- 多行台词的换行统一使用 \`\\n\`，严禁用 \`/\` 或 \` / \` 表示换行。
 
 请只改写标有「★需修改」的台词 id，保持原剧情、人设与句数不变。只输出 JSON 对象本身，不要 markdown 或解释。`,
     },
@@ -1085,10 +1271,16 @@ export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, conf
   const postEffectLines = resolvedPostEffects.map(postEffectLine).join("\n") || "(none)";
   const transitionLines = resolvedTransitions.map(transitionLine).join("\n") || "(none)";
   const exampleSe = resolvedSounds[0]?.cue || "";
+  const dramaticCtx = inferDramaticContext({ prompt: request?.prompt, beats: dialogue?.lines || [] });
+  const dramaticHint = dramaticCtx.isCalmEveryday
+    ? "克制提示：本场属于日常/舒缓对话，严禁滥用 shake/cameraShake 或高频切近景；镜头以稳定 middle 构图和细微表情/视线变化为主。"
+    : "高潮运镜提示：检测到本场存在明显冲突或情绪起伏，仅在关键爆发句允许配合一次 close 特写或轻微 shake，其余过渡句保持克制。";
   const modelLines = plan.cast.map((c) => {
     const m = index.byId.get(c.model);
+    const entry = personaEntryFor(config.story?.personas, m || { id: c.model, name: c.name });
+    const acting = characterActingProfile(c.id, { ...c, character: m?.character }, entry);
     return [
-      `- ${c.id}（${c.name}）model: ${c.model}`,
+      `- ${c.id}（${c.name}）model: ${c.model} [acting: ${acting.temper}]`,
       `  motions: ${m ? motionListFor(m.motions) || "(none)" : "(unknown model)"}`,
       `  expressions: ${m ? expressionListFor(m.expressions) || "(none)" : "(unknown model)"}`,
       m?.defaultMotion ? `  default motion: ${m.defaultMotion}` : "",
@@ -1096,8 +1288,8 @@ export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, conf
     ].filter(Boolean).join("\n");
   }).join("\n");
   const lineList = dialogue.lines.map((l) => {
-    if (l.narrate) return `- ${l.id} [narrate] ${l.narrate.replace(/\n/g, " ⏎ ")}`;
-    return `- ${l.id} [${l.say}] ${l.text.replace(/\n/g, " ⏎ ")}`;
+    if (l.narrate) return `- ${l.id} [narrate] ${formatDialogueLineForPrompt(l.narrate)}`;
+    return `- ${l.id} [${l.say}] ${formatDialogueLineForPrompt(l.text)}`;
   }).join("\n");
   const lines = dialogue.lines.length;
   const budget = directionBudgetFor(lines);
@@ -1106,6 +1298,12 @@ export const buildStoryboardMessages = ({ plan, dialogue, catalog, request, conf
   const noMotionTarget = Math.max(1, Math.round(lines * OFFICIAL_TARGETS.noMotionShare));
   const example = storyboardExample({ plan, dialogue, catalog });
 
+  const directingPrecedents = packExcerptsCleanly(ragContext?.sections?.directingPrecedents || [], 900);
+  const guidelines = getOfficialDirectingGuidelines({
+    castCount: plan.cast.length,
+    tone: plan.tone || "",
+    isFlashback: /回忆|过去|闪回/.test(`${request?.prompt || ""} ${plan?.event || ""}`),
+  });
   return [
     {
       role: "system",
@@ -1126,6 +1324,9 @@ ${plan.logline ? `一句话：${plan.logline}` : ""}
 ${formatDirectingAnchors(plan)}出场角色：
 ${castBlock(plan)}
 ${formatWorldviewCues(ragContext, 600)}
+## BanG Dream! Our Notes 演出铁律
+${guidelines}
+${directingPrecedents ? `\n## 官方同类演出先例参考（学习镜头切换与动作留白节奏）\n${directingPrecedents}\n` : ""}
 
 ## 官方节奏（30 部官方样本：8 部本地章节 + 22 部双人友情戏）
 - 台词：整条台词常见 1~${OFFICIAL_TARGETS.lineCharsP90} 字（均值 ${fixed(OFFICIAL_TARGETS.lineCharsMean, 1)} 字、p90 ${OFFICIAL_TARGETS.lineCharsP90} 字），换行片段均值 ${fixed(OFFICIAL_TARGETS.segmentCharsMean, 1)} 字；约 ${pct(OFFICIAL_TARGETS.twoLineShare)}% 两行，三行以上不足 1%；2~6 字短反应约 ${pct(OFFICIAL_TARGETS.shortShare)}%。
@@ -1191,13 +1392,14 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
   大部分 line beat 不要写 focus/camera/track，只有真的换机位时才写；同一机位保持 3~4 句，连续两句都写 focus 通常就是切太碎。推近（near/middle/far → close）是硬切，换人拉回也会硬切或快速收镜（同人拉回约 0.5 秒），不需要写 focusDuration；与同拍 zoom/pan/pedestal 并用时不要写非 0 的 focusDuration（避免同轴 tween 冲突）；三人同台时只有单人特写可以推近，且 close/very-close 会自动对准头部高度（TargetName）。
 - **换机位上限**：整场只有 ${Math.max(0, budget.focusChanges - 2)} 句 line beat 可以写 focus/camera/track（scene/positions 的 Focus 另计）；请把镜头字段集中到真正的剪辑句，其余 line beat 一个镜头字段都不要写；多写的会在合并时删除。
 - **慢推镜**：全场约 ${budget.zoomMin}~${budget.zoomMax} 次 zoom，写在情绪句/近景或结尾：推近 1.03~1.10，拉远 0.92~0.98，zoomDuration 3~5 秒、ease "OutSine"。一个机位最多 1 次；不写就静止，不要每个镜头都推。
-- **视线预算**：全场总视线（lookAt + 独立 look）约 ${gaze.total} 次；双人戏每 3~4 句最多 1 个 lookAt，三人以上只在被点名或明显反应时写。lookAt 是台上的 cast id、位置名、1~9 构图点或 "stop"；不要每句都看着对方。独立 look 最多 ${gaze.independentMax} 个（计入上面的总视线，不额外增加），如低头回避 "look": 0.4, "lookY": -0.6, "lookDuration": 0.4，结束后用 "look": "stop" 收回。
+- **视线预算**：全场总视线（lookAt + 独立 look）约 ${gaze.total} 次；双人戏每 3~4 句最多 1 个 lookAt，三人以上只在被点名或明显反应时写。lookAt 优先写台上的**对方 cast id** 或 "stop"（双人 left/right 站位时禁止写 5 或 "center"，也不要自己看自己）；不要每句都看着对方。独立 look 最多 ${gaze.independentMax} 个（计入上面的总视线，不额外增加），如低头回避 "look": 0.4, "lookY": -0.6, "lookDuration": 0.4，结束后用 "look": "stop" 收回。
 - **表演预算**：全场至少 ${budget.motionMin} 个、目标 ${motionBudget} 个表演动作（Motion/Expression，官方约 ${fixed(OFFICIAL_TARGETS.motionsPerTextLine, 2)}/句）；低于 ${budget.motionMin} 个视为不合格。约 ${noMotionTarget} 句可以完全没有 Motion（参考上限 ${budget.maxStatic} 句；超出预算时优先保留短反应句，修剪长段中的重复动作）；约 ${pct1(OFFICIAL_TARGETS.twoMotionShare)}% 的有文本行有 2 个以上表演动作 (Motion + Expression + Look + LookTarget)；独立 Expression 默认 0（官方每集约 ${fixed(OFFICIAL_TARGETS.standaloneExpressionPerEpisode, 2)} 条），确有必要最多 1 条。有 motion 就必须写 expression（merge 会按上一个表情补齐），默认 idle。exp_grinning01、exp_shadow01/02、exp_hatred01、exp_dispair01、exp_mad02、exp_sdeprecate01、exp_nohighlight01 等带脸部阴影/遮眼/失神效果的表情只用于阴沉、黑化、绝望或敌意台词，**严禁**用于温暖、开心、和解或友好道别（如「明天见」「谢谢」），也不要用 exp_bsmile*/exp_smirk01 坏笑代替温和微笑（改用 exp_smile01/02/03、exp_shy01 或 exp_idle01）。motion 优先写 stem（如 mtn_smile01），编译器会按左 _L / 中 _C / 右 _R 自动对齐面向。
-- **扩展运镜、演出特效与声音（按剧情动机使用，静坐对话可为 0，所有开关效果用完必收回）**：
-  - 建议写 ${budgetCount(0, budget.pedestal)} 个 pedestal（蹲下找东西用 -0.25，静坐对话可为 0）、${budgetCount(0, budget.panV2)} 个 pan（多句倾诉/换组横移用 -12~12，ease "OutSine" 或 "Linear"，静坐对话可为 0）、${budgetCount(0, budget.dof)} 个 dof（背景虚化用 "dof": 0.5, "dofLayers": 0；**绝不虚化聚焦说话者**，角色 dofLayers 2 必须写 dofTarget 指向非说话者）、独立 look 最多 ${gaze.independentMax} 个（计入总视线）；Se 约 ${budget.se} 条（只能写上方清单 cue；(none) 时不写），Track 约 ${budget.track} 次（close 自动限幅 ±0.25）。
+- **扩展运镜、演出特效与声音（按剧情动机使用，保持自然动态而非全程死机位，所有开关效果用完必收回）**：
+  - 建议写 ${budgetCount(0, budget.pedestal)} 个 pedestal（蹲下或轻微视角升降 -0.15~0.25，静坐对话可为 0）、${budgetCount(0, budget.panV2)} 个 pan（多句倾诉/换组横移用 -12~12，ease "OutSine" 或 "Linear"，静坐对话可为 0）、${budgetCount(0, budget.dof)} 个 dof（背景虚化用 "dof": 0.5, "dofLayers": 0；**绝不虚化聚焦说话者**，角色 dofLayers 2 必须写 dofTarget 指向非说话者）、独立 look 最多 ${gaze.independentMax} 个（计入总视线）；Se 约 ${budget.se} 条（只能写上方清单 cue；(none) 时不写），Track 约 ${budget.track} 次（close 自动限幅 ±0.25）；对话中段转折时适当搭配 zoom / track / pan 避免全程死机位。
   - 动机触发：情绪转折用 ease "OutSine" + zoom + 背景 dof + bgm: "stop"；沉默停顿用 hideTalk: true + pause（>= 0.6s 自动隐藏对话窗）；省略号/心声设 thought: true / ignoreLipSync: true；蹲起/走位用 move {dir: "down"|"up", distance, duration} + focusTargetHead: true；歪头用 angle {z}；惊呼爆发用 shake {target: "ui", power: 3~5}；回忆独白用 postEffect / frame / brightness {target: "bg", value: 0.5} / fadeColor "#FFFFFF" / transition "dissolve"，结束时必须成对写 postEffectStop: true / frameStop: true / brightness 1 / look: "stop" / role: 0 / tilt: 0。
 - **对齐中段转折点**：把 BGM 停/换、pause、推近（close）、Pedestal/Pan 与动作峰值优先放在「导演锚点」里的转折点前后 1~3 句；开场意象句给一个安静的停顿或特写，收尾回扣句不要再加大动作或换机位。
-- 听者反应写进 actions（at: 0），**每句最多 1 条**，cast 必须是台上的其他角色；不要给说话者本人写 actions，也不要一句叠两个听者。
+- 听者反应写进 actions（at: 0），**每句最多 1 条**，cast 必须是台上的其他角色；不要给说话者本人写 actions，也不要一句叠两个听者。高张力冲突或悲伤场次，听者禁止切微笑（exp_smile/exp_bsmile）。
+- ${dramaticHint}
 - focus 优先写构图点/位置，角色 focus 只给 close 近景和情绪最重的 1~2 句；close / very-close 必须 focus 到角色 id 或该角色的位置，不要用 focus 5。track 只在换组/群像横移时写，-4~4，双人通常 0~1 次。
 - 没有合适的动作/表情/特效就省略字段，不要编清单之外的名字。
 
@@ -1629,7 +1831,7 @@ const SHADOW_OMINOUS_RE = /^exp_(?:shadow\d*|hatred\d*|mad0[12]|dispair\d*|dispa
 const DARK_SINISTER_INTENT_RE = /黑化|阴笑|冷笑|狞笑|诡异|恐怖|可怕|吓人|吓唬|鬼屋|幽灵|万圣节|算计|报复|复仇|威胁|暗算|背叛|仇恨|怨恨|诅咒|恶魔|噩梦|阴谋|别怪我|走着瞧|真可怜|蠢货|呵呵|哼哼|崩坏|黑暗面|黑影|杀死|杀掉|去死|死期|找死|弄死|毒死|索命|阴森|惊悚|悬疑|反派|敌意|dark|sinister|creepy|evil|ominous|horror|threat|revenge|villain|nightmare/i;
 const NEGATED_REASSURANCE_RE = /(?:不用|不必|不要|别|没必要|不会再?|不再|没什么好|哪会)(?:担心|害怕|恐惧|不安|焦虑|难过|伤心|哭|自卑|迷茫|压抑|紧张|讨厌|孤单|寂寞|失败|痛苦)/g;
 const GLOOMY_SAD_INTENT_RE = /对不起|抱歉|害怕|恐惧|担心|不安|焦虑|难过|伤心|哭|泪|痛|苦|低落|消沉|阴郁|委屈|自卑|配不上|做不到|写不出|唱不出|弹不出|不行|失败|搞砸|逃避|孤单|寂寞|迷茫|乱了|沉重|压抑|叹气|讨厌|烦|算了|没用|糟糕|崩溃|失落|伤感|嫉妒|羡慕|冷漠|疏远|内省|紧张|sad|gloom|depress|anxious|sorry|afraid|scared|tired|exhausted|hurt|pain|lonely/i;
-const WARM_FRIENDLY_FAREWELL_RE = /明天见|回头见|下次见|待会见|再见|拜拜|晚安|早安|一路顺风|路上小心|欢迎|谢谢|多谢|感谢|不客气|辛苦了|加油|太好了|开心|高兴|快乐|幸福|喜欢|温柔|安心|放心|说定了|约好了|一起|顺利|没问题|期待|恭喜|祝贺|请多关照|保重|没关系|别担心|不用担心|挺好的|很棒|真好|see you|good\s*bye|bye|good\s*night|thank/i;
+const WARM_FRIENDLY_FAREWELL_RE = /明天见|回头见|下次见|待会见|再见|拜拜|晚安|早安|一路顺风|路上小心|欢迎|谢谢|多谢|感谢|不客气|辛苦了|加油|太好了|开心|高兴|快乐|幸福|喜欢|温柔|安心|放心|说定了|约好了|一起|顺利|没问题|期待|恭喜|祝贺|请多关照|保重|没关系|别担心|不用担心|挺好的|很棒|真好|哈哈|嘿嘿|嘻嘻|自拍|合照|合影|好看|可爱|开玩笑|逗你|see you|good\s*bye|bye|good\s*night|thank/i;
 const WARM_MOTION_RE = /^mtn_(?:smile|bye|nod|cheer|wink)/i;
 const WARM_TONE_RE = /温暖日常|轻松搞笑|明亮庆祝/;
 
@@ -1725,6 +1927,363 @@ export const sanitizeOminousExpressions = (beats, { cast, catalog, plan = null, 
     }
   });
   return replaced;
+};
+
+const CASCADE_CAMERA_KEYS = [
+  "focus", "camera", "track", "focusDuration", "trackDuration", "cameraDuration",
+  "focusSharp", "focusTargetHead", "ease", "cameraDelay",
+  "zoom", "zoomDuration", "pan", "panDuration", "panFocusSlide",
+  "pedestal", "pedestalDuration", "dof", "dofDuration", "dofLayers", "dofTarget",
+  "role", "roleDuration", "tilt", "tiltDuration",
+];
+
+// Reusable official focus/close-up/gaze budget & tween-collision guard shared by staged and agentic pipelines.
+export const enforceCameraAndGazeBudgets = (
+  beats,
+  { maxOnStage = 3, warnings = [], injectCloseUps = false } = {},
+) => {
+  const merged = Array.isArray(beats) ? beats : [];
+  const hasCamera = (beat) => beat && (beat.focus !== undefined || beat.camera !== undefined || beat.track !== undefined);
+  const hasAnyTween = (beat) => beat && (hasCamera(beat) || beat.zoom !== undefined || beat.pan !== undefined || beat.pedestal !== undefined);
+
+  // If a structural positions/camera beat precedes a tweening beat with 0 elapsed talk/pause
+  // (even across intervening instant beats like `se`, `bgm`, `frame`), zero focusDuration/trackDuration
+  // so it cannot cause tweenCollision.
+  const advancesTimeline = (beat) =>
+    "say" in beat || "narrate" in beat || "pause" in beat || "fade" in beat ||
+    ("move" in beat && !beat.to) || ("action" in beat && Number(beat.duration) > 0);
+  for (let i = 0; i < merged.length - 1; i++) {
+    const cur = merged[i];
+    if (!isObj(cur) || "say" in cur || "narrate" in cur || "pause" in cur) continue;
+    if (!("positions" in cur || "camera" in cur || "focus" in cur || "track" in cur)) continue;
+    for (let j = i + 1; j < merged.length; j++) {
+      const next = merged[j];
+      if (!isObj(next)) continue;
+      if (hasAnyTween(next)) {
+        if (cur.focusDuration === undefined || Number(cur.focusDuration) > 0) cur.focusDuration = 0;
+        if (cur.track !== undefined && (cur.trackDuration === undefined || Number(cur.trackDuration) > 0)) {
+          cur.trackDuration = 0;
+        }
+        break;
+      }
+      if (advancesTimeline(next)) break;
+    }
+  }
+
+  // Inject 1-2 close-up + recovery pairs on substantial scripts that stayed 100% in middle/near framing.
+  const textBeats = merged.filter((beat) => isObj(beat) && ("say" in beat || "narrate" in beat));
+  const hasAnyClose = merged.some((b) => isObj(b) && (cameraNumber(b.camera) ?? 0) >= CAMERA_NUMBER.close);
+  if (injectCloseUps && textBeats.length >= 10 && !hasAnyClose) {
+    const sayIndices = [];
+    const stageAt = [];
+    let currentOnStage = 0;
+    const placedSet = new Set();
+    for (let i = 0; i < merged.length; i++) {
+      const b = merged[i];
+      if (isObj(b) && isObj(b.positions)) {
+        placedSet.clear();
+        for (const [k, v] of Object.entries(b.positions)) if (v && v !== "off") placedSet.add(k);
+        currentOnStage = placedSet.size;
+      }
+      stageAt[i] = { count: currentOnStage, on: new Set(placedSet) };
+      if (isObj(b) && "say" in b && placedSet.has(b.say)) sayIndices.push(i);
+    }
+    const anchors = sayIndices.length >= 16
+      ? [Math.floor(sayIndices.length * 0.35), Math.floor(sayIndices.length * 0.72)]
+      : [Math.floor(sayIndices.length * 0.5)];
+    for (const posIdx of anchors) {
+      const idx = sayIndices[posIdx];
+      const b = merged[idx];
+      const nextIdx = sayIndices[posIdx + 1];
+      const nextBeat = nextIdx != null ? merged[nextIdx] : null;
+      if (!b || !nextBeat || hasCamera(b) || hasCamera(nextBeat)) continue;
+      if (idx > 0 && ("positions" in merged[idx - 1] || "scene" in merged[idx - 1])) continue;
+      b.camera = "close";
+      b.focus = b.say;
+      b.focusDuration = 0;
+      const stCount = stageAt[nextIdx]?.count || 2;
+      nextBeat.camera = Math.min(maxOnStage, stCount) >= 3 ? "near" : "middle";
+      nextBeat.focus = 5;
+      nextBeat.focusDuration = 0;
+    }
+  }
+
+  const cameraBudget = directionBudgetFor(textBeats.length);
+  const structuralFocus = merged.filter((beat) => isObj(beat) && !("say" in beat || "narrate" in beat) &&
+    (beat.scene !== undefined || beat.positions !== undefined || hasCamera(beat))).length;
+  const lineFocus = textBeats.filter(hasCamera);
+  const lineIndexMap = new Map(lineFocus.map((beat, idx) => [beat, idx]));
+  const allowedLineFocus = Math.max(0, cameraBudget.focusChanges - structuralFocus);
+  let focusPruned = 0;
+  if (lineFocus.length > allowedLineFocus) {
+    const redundantIndices = new Set();
+    let prevShot = { camera: CAMERA_NUMBER.middle, focus: undefined, track: 0 };
+    for (const beat of merged) {
+      const isText = "say" in beat || "narrate" in beat;
+      const effCam = cameraNumber(beat.camera) ?? prevShot.camera;
+      const effFocus = beat.focus !== undefined ? beat.focus : prevShot.focus;
+      const effTrack = beat.track ?? 0;
+      if (!isText) {
+        if (beat.scene !== undefined || beat.positions !== undefined || hasCamera(beat)) {
+          prevShot = {
+            camera: cameraNumber(beat.camera) ?? (beat.scene !== undefined ? CAMERA_NUMBER.middle : prevShot.camera),
+            focus: beat.focus !== undefined ? beat.focus : (beat.scene !== undefined || beat.positions !== undefined ? undefined : prevShot.focus),
+            track: beat.track ?? 0,
+          };
+        }
+        continue;
+      }
+      const idx = lineIndexMap.get(beat);
+      if (idx === undefined) continue;
+      if (effCam === prevShot.camera && effFocus === prevShot.focus && effTrack === prevShot.track &&
+          beat.zoom === undefined && beat.pan === undefined && beat.dof === undefined) {
+        redundantIndices.add(idx);
+      } else {
+        prevShot = { camera: effCam, focus: effFocus, track: effTrack };
+      }
+    }
+
+    const units = [];
+    const claimed = new Set();
+    let openCloses = [];
+    for (const beat of merged) {
+      const isText = "say" in beat || "narrate" in beat;
+      if (!isText) {
+        const d = cameraNumber(beat.camera);
+        if (beat.scene !== undefined || (d !== undefined && d < CAMERA_NUMBER.close)) openCloses = [];
+        continue;
+      }
+      const idx = lineIndexMap.get(beat);
+      if (idx === undefined) continue;
+      const d = cameraNumber(beat.camera);
+      if (d !== undefined && d >= CAMERA_NUMBER.close) {
+        openCloses.push(idx);
+      } else if (openCloses.length && (d === undefined || d < CAMERA_NUMBER.close)) {
+        for (const cIdx of openCloses) {
+          units.push({ indices: [cIdx, idx], isPair: true, unclosed: false });
+          claimed.add(cIdx);
+        }
+        claimed.add(idx);
+        openCloses = [];
+      } else {
+        units.push({ indices: [idx], isPair: false, unclosed: false });
+        claimed.add(idx);
+      }
+    }
+    for (const cIdx of openCloses) {
+      if (!claimed.has(cIdx)) units.push({ indices: [cIdx], isPair: false, unclosed: true });
+    }
+    units.sort((a, b) => a.indices[0] - b.indices[0]);
+
+    const keepIndices = new Set();
+    const hasPairedCloseUp = units.some((u) => u.isPair);
+    if (lineFocus.length === allowedLineFocus + 1 && hasPairedCloseUp) {
+      if (redundantIndices.size > 0) {
+        const pairedMember = new Set(units.filter((u) => u.isPair).flatMap((u) => u.indices));
+        const dropIdx = [...redundantIndices].find((i) => !pairedMember.has(i)) ?? [...redundantIndices][0];
+        for (let i = 0; i < lineFocus.length; i++) if (i !== dropIdx) keepIndices.add(i);
+      } else {
+        for (let i = 0; i < lineFocus.length; i++) keepIndices.add(i);
+      }
+    } else {
+      const tryAddUnit = (u) => {
+        const added = u.indices.filter((i) => !keepIndices.has(i));
+        if (keepIndices.size + added.length > allowedLineFocus) return false;
+        for (const i of added) keepIndices.add(i);
+        return true;
+      };
+      const isRedundantUnit = (u) => u.indices.every((i) => redundantIndices.has(i));
+      const pairedUnits = units.filter((u) => u.isPair && !isRedundantUnit(u));
+      const singleUnits = units.filter((u) => !u.isPair && !u.unclosed && !isRedundantUnit(u));
+      const unclosedUnits = units.filter((u) => u.unclosed && !isRedundantUnit(u));
+      const fallbackUnits = units.filter(isRedundantUnit);
+
+      for (const u of evenlySpaced(pairedUnits, Math.min(pairedUnits.length, Math.floor(allowedLineFocus / 2) || allowedLineFocus))) {
+        tryAddUnit(u);
+      }
+      const remaining = allowedLineFocus - keepIndices.size;
+      if (remaining > 0) {
+        for (const u of evenlySpaced(singleUnits, Math.min(singleUnits.length, remaining))) tryAddUnit(u);
+      }
+      for (const pool of [pairedUnits, singleUnits, unclosedUnits, fallbackUnits]) {
+        if (keepIndices.size >= allowedLineFocus) break;
+        for (const u of pool) {
+          if (keepIndices.size >= allowedLineFocus) break;
+          tryAddUnit(u);
+        }
+      }
+    }
+
+    const keep = new Set([...keepIndices].map((i) => lineFocus[i]));
+    let removed = 0;
+    for (const beat of lineFocus) {
+      if (keep.has(beat)) continue;
+      for (const key of CASCADE_CAMERA_KEYS) delete beat[key];
+      removed++;
+    }
+    focusPruned = removed;
+    if (removed > 0) {
+      warnings.push({ code: "focusBudget",
+        message: `换机位 ${lineFocus.length + structuralFocus} 处，超过本场 Focus 预算 ${cameraBudget.focusChanges}；` +
+          `已省略 ${removed} 处 line 镜头，保留的剪辑点成对均匀分布` });
+    }
+  }
+
+  // Recover whenever active focus remained off-center on a different character after pruning (e.g. a close-up
+  // or off-center cut kept on beat N while beat N+1's recovery focus was pruned). Respect allowedLineFocus
+  // budget: insert recovery `focus: 5` if room remains, else center the preceding kept beat so cuts stay <= budget.
+  {
+    let currentDirected = textBeats.filter(hasCamera).length;
+    let secStage = {};
+    let secDistance = CAMERA_NUMBER.middle;
+    let secFocusCast = "";
+    let secOffCenter = false;
+    let secLastFocusBeat = null;
+    for (const beat of merged) {
+      if (!isObj(beat)) continue;
+      if ("scene" in beat) {
+        secStage = isObj(beat.positions) ? { ...beat.positions } : {};
+        const stageSize = Object.keys(secStage).length;
+        secDistance = cameraNumber(beat.camera) ?? (stageSize >= 3 ? CAMERA_NUMBER.near : CAMERA_NUMBER.middle);
+        secLastFocusBeat = null;
+        if (beat.focus === undefined || beat.focus === 5 || beat.focus === "center") {
+          secFocusCast = "";
+          secOffCenter = false;
+        } else {
+          secFocusCast = focusedCast(beat.focus, secStage);
+          secOffCenter = stageSize >= 2 && (secFocusCast !== "" || (typeof beat.focus === "number" && beat.focus !== 5));
+        }
+        continue;
+      }
+      if (isObj(beat.positions)) {
+        secStage = { ...beat.positions };
+        const stageSize = Object.keys(secStage).length;
+        const posDist = cameraNumber(beat.camera);
+        if (posDist !== undefined) secDistance = posDist;
+        else if (stageSize >= 3) secDistance = CAMERA_NUMBER.near;
+        secLastFocusBeat = null;
+        if (beat.focus === undefined || beat.focus === 5 || beat.focus === "center") {
+          secFocusCast = "";
+          secOffCenter = false;
+        } else {
+          secFocusCast = focusedCast(beat.focus, secStage);
+          secOffCenter = stageSize >= 2 && (secFocusCast !== "" || (typeof beat.focus === "number" && beat.focus !== 5));
+        }
+        continue;
+      }
+      if ("move" in beat && beat.to) {
+        const slot = isObj(beat.to) ? (beat.to.at || beat.to.slot || beat.to.pos) : beat.to;
+        if (slot === "off") delete secStage[beat.move];
+        else if (slot) secStage[beat.move] = beat.to;
+      }
+
+      const stageSize = Object.keys(secStage).length;
+      if ("say" in beat && stageSize >= 2 && beat.focus === undefined) {
+        const wrongCast = Boolean(secFocusCast) && beat.say !== secFocusCast;
+        const offCenterMismatch = secOffCenter && (!secFocusCast || beat.say !== secFocusCast);
+        if (wrongCast || offCenterMismatch) {
+          const fallbackDist = stageSize >= 3 ? "near" : "middle";
+          const canAddCut = !hasCamera(beat) ? currentDirected < allowedLineFocus : true;
+          if (canAddCut) {
+            if (!hasCamera(beat)) currentDirected += 1;
+            if (beat.camera === undefined && secDistance >= CAMERA_NUMBER.close) {
+              setCameraDistance(beat, fallbackDist);
+              secDistance = cameraNumber(beat.camera);
+            }
+            beat.focus = 5;
+            if (stageSize >= 3 && beat.track !== undefined && Number(beat.track) !== 0) beat.track = 0;
+          } else if (secLastFocusBeat) {
+            if ((cameraNumber(secLastFocusBeat.camera) ?? CAMERA_NUMBER.middle) >= CAMERA_NUMBER.close) {
+              setCameraDistance(secLastFocusBeat, fallbackDist);
+              secDistance = cameraNumber(secLastFocusBeat.camera);
+            }
+            secLastFocusBeat.focus = 5;
+            if (stageSize >= 3 && secLastFocusBeat.track !== undefined && Number(secLastFocusBeat.track) !== 0) {
+              secLastFocusBeat.track = 0;
+            }
+          }
+          secFocusCast = "";
+          secOffCenter = false;
+          secLastFocusBeat = null;
+          warnings.push({ code: "focusRecover", message: "裁切镜头后发言人切换，自动恢复居中焦点 (focus: 5)" });
+        }
+      }
+
+      const d = cameraNumber(beat.camera);
+      if (d !== undefined) secDistance = d;
+      if (d !== undefined || beat.focus !== undefined) {
+        if (stageSize <= 1) {
+          secFocusCast = Object.keys(secStage)[0] || "";
+          secOffCenter = false;
+          secLastFocusBeat = null;
+        } else if (beat.focus === 5 || beat.focus === "center" || (beat.focus === undefined && secDistance < CAMERA_NUMBER.close)) {
+          secFocusCast = "";
+          secOffCenter = false;
+          secLastFocusBeat = null;
+        } else if (beat.focus !== undefined) {
+          secFocusCast = focusedCast(beat.focus, secStage);
+          secOffCenter = beat.focus !== 5 && beat.focus !== "center";
+          secLastFocusBeat = beat;
+        }
+      }
+    }
+  }
+
+  for (const beat of textBeats) {
+    if (beat.lookAt !== undefined && beat.look !== undefined) {
+      delete beat.look;
+      delete beat.lookY;
+      delete beat.lookDuration;
+      warnings.push({ code: "lookChannel", message: "lookAt 与 look 同时出现，保留 lookAt" });
+    }
+  }
+  const gazeSlots = [];
+  for (const beat of textBeats) {
+    if (beat.lookAt !== undefined && beat.lookAt !== "" && beat.lookAt !== LOOK_STOP)
+      gazeSlots.push({ beat, key: "lookAt" });
+    if (beat.look !== undefined && beat.look !== LOOK_STOP)
+      gazeSlots.push({ beat, key: "look" });
+    for (const action of Array.isArray(beat.actions) ? beat.actions : []) {
+      if (action && action.lookAt !== undefined && action.lookAt !== "" && action.lookAt !== LOOK_STOP)
+        gazeSlots.push({ beat, action, key: "actionLookAt" });
+    }
+  }
+  let gazePruned = 0;
+  if (gazeSlots.length > cameraBudget.lookAt) {
+    const keep = new Set();
+    const offset = gazeSlots.find((slot) => slot.key === "look");
+    if (offset) keep.add(offset);
+    for (const slot of evenlySpaced(gazeSlots.filter((item) => !keep.has(item)), cameraBudget.lookAt - keep.size))
+      keep.add(slot);
+    let removed = 0;
+    for (const slot of gazeSlots) {
+      if (keep.has(slot)) continue;
+      if (slot.action) delete slot.action.lookAt;
+      else {
+        delete slot.beat.lookAt;
+        if (slot.key === "look") {
+          delete slot.beat.lookY;
+          delete slot.beat.lookDuration;
+        }
+      }
+      removed++;
+    }
+    gazePruned = removed;
+    warnings.push({ code: "gazeBudget",
+      message: `视线 ${gazeSlots.length} 处，超过本场预算 ${cameraBudget.lookAt}；已省略 ${removed} 处视线` });
+  }
+
+  const rawFocus = structuralFocus + lineFocus.length;
+  const rawGaze = gazeSlots.length;
+  return {
+    lineCount: textBeats.length,
+    rawFocus,
+    focusPruned,
+    finalFocus: rawFocus - focusPruned,
+    rawGaze,
+    gazePruned,
+    finalGaze: rawGaze - gazePruned,
+  };
 };
 
 const defaultScene = ({ plan, catalog, maxOnStage = 3 }) => {
@@ -1914,182 +2473,8 @@ export const mergeStagedScript = ({ plan, dialogue, storyboard, catalog, request
     }
   });
   sanitizeOminousExpressions(merged, { cast: plan.cast, catalog, plan, request, warnings });
-  // Shot-pair-aware storyboard pruning: pair (close/very-close/macro push-in -> middle/far recovery) as atomic units
-  // so pruning never strands a 2.8x close-up on an off-screen speaker, and cascade-clean shot-attached FX fields.
-  const CASCADE_CAMERA_KEYS = [
-    "focus", "camera", "track", "focusDuration", "trackDuration", "cameraDuration",
-    "focusSharp", "focusTargetHead", "ease", "cameraDelay",
-    "zoom", "zoomDuration", "pan", "panDuration", "panFocusSlide",
-    "pedestal", "pedestalDuration", "dof", "dofDuration", "dofLayers", "dofTarget",
-    "role", "roleDuration", "tilt", "tiltDuration",
-  ];
-  const textBeats = merged.filter((beat) => "say" in beat || "narrate" in beat);
-  const cameraBudget = directionBudgetFor(textBeats.length);
-  const hasCamera = (beat) => beat.focus !== undefined || beat.camera !== undefined || beat.track !== undefined;
-  const structuralFocus = merged.filter((beat) => !("say" in beat || "narrate" in beat) &&
-    (beat.scene !== undefined || beat.positions !== undefined || hasCamera(beat))).length;
-  const lineFocus = textBeats.filter(hasCamera);
-  const lineIndexMap = new Map(lineFocus.map((beat, idx) => [beat, idx]));
-  const allowedLineFocus = Math.max(0, cameraBudget.focusChanges - structuralFocus);
-  let focusPruned = 0;
-  if (lineFocus.length > allowedLineFocus) {
-    const redundantIndices = new Set();
-    let prevShot = { camera: CAMERA_NUMBER.middle, focus: undefined, track: 0 };
-    for (const beat of merged) {
-      const isText = "say" in beat || "narrate" in beat;
-      const effCam = cameraNumber(beat.camera) ?? prevShot.camera;
-      const effFocus = beat.focus !== undefined ? beat.focus : prevShot.focus;
-      const effTrack = beat.track ?? 0;
-      if (!isText) {
-        if (beat.scene !== undefined || beat.positions !== undefined || hasCamera(beat)) {
-          prevShot = {
-            camera: cameraNumber(beat.camera) ?? (beat.scene !== undefined ? CAMERA_NUMBER.middle : prevShot.camera),
-            focus: beat.focus !== undefined ? beat.focus : (beat.scene !== undefined || beat.positions !== undefined ? undefined : prevShot.focus),
-            track: beat.track ?? 0,
-          };
-        }
-        continue;
-      }
-      const idx = lineIndexMap.get(beat);
-      if (idx === undefined) continue;
-      if (effCam === prevShot.camera && effFocus === prevShot.focus && effTrack === prevShot.track &&
-          beat.zoom === undefined && beat.pan === undefined && beat.dof === undefined) {
-        redundantIndices.add(idx);
-      } else {
-        prevShot = { camera: effCam, focus: effFocus, track: effTrack };
-      }
-    }
-
-    const units = [];
-    const claimed = new Set();
-    let openCloses = [];
-    for (const beat of merged) {
-      const isText = "say" in beat || "narrate" in beat;
-      if (!isText) {
-        const d = cameraNumber(beat.camera);
-        if (beat.scene !== undefined || (d !== undefined && d < CAMERA_NUMBER.close)) openCloses = [];
-        continue;
-      }
-      const idx = lineIndexMap.get(beat);
-      if (idx === undefined) continue;
-      const d = cameraNumber(beat.camera);
-      if (d !== undefined && d >= CAMERA_NUMBER.close) {
-        openCloses.push(idx);
-      } else if (openCloses.length && (d === undefined || d < CAMERA_NUMBER.close)) {
-        for (const cIdx of openCloses) {
-          units.push({ indices: [cIdx, idx], isPair: true, unclosed: false });
-          claimed.add(cIdx);
-        }
-        claimed.add(idx);
-        openCloses = [];
-      } else {
-        units.push({ indices: [idx], isPair: false, unclosed: false });
-        claimed.add(idx);
-      }
-    }
-    for (const cIdx of openCloses) {
-      if (!claimed.has(cIdx)) units.push({ indices: [cIdx], isPair: false, unclosed: true });
-    }
-    units.sort((a, b) => a.indices[0] - b.indices[0]);
-
-    const keepIndices = new Set();
-    const hasPairedCloseUp = units.some((u) => u.isPair);
-    if (lineFocus.length === allowedLineFocus + 1 && hasPairedCloseUp) {
-      if (redundantIndices.size > 0) {
-        const pairedMember = new Set(units.filter((u) => u.isPair).flatMap((u) => u.indices));
-        const dropIdx = [...redundantIndices].find((i) => !pairedMember.has(i)) ?? [...redundantIndices][0];
-        for (let i = 0; i < lineFocus.length; i++) if (i !== dropIdx) keepIndices.add(i);
-      } else {
-        for (let i = 0; i < lineFocus.length; i++) keepIndices.add(i);
-      }
-    } else {
-      const tryAddUnit = (u) => {
-        const added = u.indices.filter((i) => !keepIndices.has(i));
-        if (keepIndices.size + added.length > allowedLineFocus) return false;
-        for (const i of added) keepIndices.add(i);
-        return true;
-      };
-      const isRedundantUnit = (u) => u.indices.every((i) => redundantIndices.has(i));
-      const pairedUnits = units.filter((u) => u.isPair && !isRedundantUnit(u));
-      const singleUnits = units.filter((u) => !u.isPair && !u.unclosed && !isRedundantUnit(u));
-      const unclosedUnits = units.filter((u) => u.unclosed && !isRedundantUnit(u));
-      const fallbackUnits = units.filter(isRedundantUnit);
-
-      for (const u of evenlySpaced(pairedUnits, Math.min(pairedUnits.length, Math.floor(allowedLineFocus / 2) || allowedLineFocus))) {
-        tryAddUnit(u);
-      }
-      const remaining = allowedLineFocus - keepIndices.size;
-      if (remaining > 0) {
-        for (const u of evenlySpaced(singleUnits, Math.min(singleUnits.length, remaining))) tryAddUnit(u);
-      }
-      for (const pool of [pairedUnits, singleUnits, unclosedUnits, fallbackUnits]) {
-        if (keepIndices.size >= allowedLineFocus) break;
-        for (const u of pool) {
-          if (keepIndices.size >= allowedLineFocus) break;
-          tryAddUnit(u);
-        }
-      }
-    }
-
-    const keep = new Set([...keepIndices].map((i) => lineFocus[i]));
-    let removed = 0;
-    for (const beat of lineFocus) {
-      if (keep.has(beat)) continue;
-      for (const key of CASCADE_CAMERA_KEYS) delete beat[key];
-      removed++;
-    }
-    focusPruned = removed;
-    if (removed > 0) {
-      warnings.push({ code: "focusBudget",
-        message: `换机位 ${lineFocus.length + structuralFocus} 处，超过本场 Focus 预算 ${cameraBudget.focusChanges}；` +
-          `已省略 ${removed} 处 line 镜头，保留的剪辑点成对均匀分布` });
-    }
-  }
-  // One gaze channel per beat, and the measured look rate for the scene. "stop" resets are preserved whenever an
-  // active gaze precedes them, and do not consume the active gaze budget.
-  for (const beat of textBeats) {
-    if (beat.lookAt !== undefined && beat.look !== undefined) {
-      delete beat.look;
-      delete beat.lookY;
-      delete beat.lookDuration;
-      warnings.push({ code: "lookChannel", message: "lookAt 与 look 同时出现，保留 lookAt" });
-    }
-  }
-  const gazeSlots = [];
-  for (const beat of textBeats) {
-    if (beat.lookAt !== undefined && beat.lookAt !== "" && beat.lookAt !== LOOK_STOP)
-      gazeSlots.push({ beat, key: "lookAt" });
-    if (beat.look !== undefined && beat.look !== LOOK_STOP)
-      gazeSlots.push({ beat, key: "look" });
-    for (const action of Array.isArray(beat.actions) ? beat.actions : []) {
-      if (action && action.lookAt !== undefined && action.lookAt !== "" && action.lookAt !== LOOK_STOP)
-        gazeSlots.push({ beat, action, key: "actionLookAt" });
-    }
-  }
-  let gazePruned = 0;
-  if (gazeSlots.length > cameraBudget.lookAt) {
-    const keep = new Set();
-    const offset = gazeSlots.find((slot) => slot.key === "look");
-    if (offset) keep.add(offset);
-    for (const slot of evenlySpaced(gazeSlots.filter((item) => !keep.has(item)), cameraBudget.lookAt - keep.size))
-      keep.add(slot);
-    let removed = 0;
-    for (const slot of gazeSlots) {
-      if (keep.has(slot)) continue;
-      if (slot.action) delete slot.action.lookAt;
-      else {
-        delete slot.beat.lookAt;
-        if (slot.key === "look") {
-          delete slot.beat.lookY;
-          delete slot.beat.lookDuration;
-        }
-      }
-      removed++;
-    }
-    gazePruned = removed;
-    warnings.push({ code: "gazeBudget",
-      message: `视线 ${gazeSlots.length} 处，超过本场预算 ${cameraBudget.lookAt}；已省略 ${removed} 处视线` });
-  }
+  const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
+  const camStats = enforceCameraAndGazeBudgets(merged, { maxOnStage, warnings, injectCloseUps: false });
   // The storyboard pass sometimes over-directs: keep one listener reaction per line and one standalone expression per
   // scene. Both limits are what the official episodes do and what the prompt asks for.
   let standaloneExpressions = 0;
@@ -2201,21 +2586,14 @@ export const mergeStagedScript = ({ plan, dialogue, storyboard, catalog, request
     for (const action of Array.isArray(beat.actions) ? beat.actions : [])
       fillMotionExpression(action, action?.cast || beat.say);
   }
-  const maxOnStage = Math.max(2, Math.min(3, Math.round(Number(config.story?.maxOnStage ?? 3) || 3)));
   if (!merged.length || !("scene" in merged[0])) merged.unshift(defaultScene({ plan, catalog, maxOnStage }));
   spreadPositions(merged, maxOnStage, warnings);
 
   const cast = Object.fromEntries(plan.cast.map((c) => [c.id, { model: c.model, name: c.name }]));
-  const rawFocus = structuralFocus + lineFocus.length;
-  const rawGaze = gazeSlots.length;
   return {
     warnings,
     normalization: {
-      direction: {
-        lineCount: textBeats.length,
-        rawFocus, focusPruned, finalFocus: rawFocus - focusPruned,
-        rawGaze, gazePruned, finalGaze: rawGaze - gazePruned,
-      },
+      direction: { ...camStats },
       names: { ...nameStats },
     },
     doc: {
@@ -2286,10 +2664,18 @@ export const buildVoiceDirectionMessages = ({ plan, doc, request = {}, config = 
       item.expression ? `expression=${item.expression}` : "",
       item.motion ? `motion=${item.motion}` : "",
     ].filter(Boolean).join(", ");
-    return `- ${item.id} [${item.speakerName}${visual ? ` | ${visual}` : ""}] ${item.text.replace(/\n/g, " ⏎ ")}`;
+    return `- ${item.id} [${item.speakerName}${visual ? ` | ${visual}` : ""}] ${formatDialogueLineForPrompt(item.text)}`;
   }).join("\n");
 
   const maxSpecial = items.length >= 7 ? Math.floor(items.length * 0.15) : Math.min(1, items.length);
+  const voicePersonaHints = (plan?.cast || [])
+    .map((c) => {
+      const entry = personaEntryFor(config?.story?.personas, { id: c.model, name: c.name });
+      const hint = voiceDirectionPersonaHint(entry);
+      return hint ? `- ${c.name}（${c.id}）：${hint}` : "";
+    })
+    .filter(Boolean)
+    .join("\n");
 
   return [
     {
@@ -2315,6 +2701,7 @@ ${plan?.logline ? `一句话：${plan.logline}` : ""}
 整体情绪：${plan?.tone || "温暖日常"}
 ${plan?.understanding?.relationshipDynamic ? `关系张力：${plan.understanding.relationshipDynamic}\n` : ""}${formatDirectingAnchors(plan)}出场角色：
 ${plan ? castBlock(plan) : "(未提供)"}
+${voicePersonaHints ? `\n## 角色声线与情感克制提示\n${voicePersonaHints}\n` : ""}
 
 ## 情绪标签说明
 ${labelHint}
@@ -2430,4 +2817,285 @@ export const applyVoiceDirection = ({ doc, direction, warnings = [] } = {}) => {
     if (entry.ttsText) beat.ttsText = entry.ttsText;
   }
   return normalized;
+};
+
+// ---- Stage 5.5: Director Review & Surgical Patching ----------------------------------------------------------
+// Reviews the fully staged + voice-directed script as a cohesive ADV episode against character personas,
+// acting continuity, camera/shake restraint, and official-linter findings, returning minimal surgical patches.
+
+export const buildDirectorReviewMessages = ({
+  doc,
+  plan = null,
+  catalog = null,
+  request = {},
+  config = {},
+  actingAudit = null,
+  reviewHints = null,
+} = {}) => {
+  const idx = modelIndex(catalog || { models: [] });
+  const castObj = doc?.cast || {};
+  const castEntriesList = Object.entries(castObj);
+  const partnerNames = castEntriesList.map(([, entry]) => entry?.name).filter(Boolean);
+  const castLines = castEntriesList.map(([cid, entry]) => {
+    const m = idx.byId.get(entry?.model) || { id: entry?.model, name: entry?.name, character: entry?.name };
+    const pEntry =
+      personaEntryFor(config?.story?.personas, {
+        id: entry?.model,
+        name: entry?.name || m?.name,
+        character: entry?.name || m?.character,
+      }) || personaEntryFor(config?.story?.personas, m);
+    const hasStructured = Boolean(
+      pEntry?.structured?.speechStyle ||
+      pEntry?.structured?.corePersonality ||
+      pEntry?.structured?.forbiddenOoc ||
+      pEntry?.structured?.speech ||
+      pEntry?.structured?.personality,
+    );
+    const anchor = hasStructured
+      ? personaVoiceAnchor(pEntry, {
+          partners: partnerNames.filter((n) => n !== (entry?.name || m?.name)),
+          maxChars: 1100,
+        })
+      : "";
+    const personaSnippet = (anchor || dialoguePersonaPrompt(pEntry, 950)).replace(/\s+/g, " ").trim();
+    const acting = characterActingProfile(cid, { ...entry, character: m?.character }, pEntry);
+    return [
+      `### ${cid}（${entry?.name || m?.name || cid}）model: ${entry?.model || ""} [acting: ${acting.temper}]`,
+      personaSnippet ? `人设口吻要点：${personaSnippet}` : "人设：按角色公开设定与上下文表现",
+      m?.motions?.length ? `可用 motions: ${motionListFor(m.motions)}` : "",
+      m?.expressions?.length ? `可用 expressions: ${expressionListFor(m.expressions)}` : "",
+    ].filter(Boolean).join("\n");
+  }).join("\n\n");
+
+  const beats = Array.isArray(doc?.beats) ? doc.beats : [];
+  const beatRows = beats.map((b, i) => {
+    if (!isObj(b)) return null;
+    if ("scene" in b) return `[${i}] SCENE ${b.scene}${b.bgm ? ` bgm=${b.bgm}` : ""} pos=${JSON.stringify(b.positions || {})}`;
+    if ("say" in b) {
+      const bits = [
+        `[${i}] SAY ${b.say}`,
+        b.motion ? `mtn=${b.motion}` : "",
+        b.expression ? `exp=${b.expression}` : "",
+        b.lookAt ? `look=${b.lookAt}` : "",
+        b.camera ? `cam=${b.camera}` : "",
+        b.focus != null ? `focus=${b.focus}` : "",
+        b.emotion ? `tts=${b.emotion}` : "",
+        b.ttsCaption ? `cap="${b.ttsCaption}"` : "",
+        Array.isArray(b.actions) && b.actions.length ? `actions=${JSON.stringify(b.actions)}` : "",
+      ].filter(Boolean).join(" ");
+      return `${bits} | "${formatDialogueLineForPrompt(b.text || "")}"`;
+    }
+    if ("narrate" in b) return `[${i}] NARRATE | "${formatDialogueLineForPrompt(b.narrate || "")}"`;
+    return `[${i}] ${JSON.stringify(b)}`;
+  }).filter(Boolean).join("\n");
+
+  const findings = [
+    ...(actingAudit?.lint?.errors || []).map((e) => `- [ERROR beat=${e.beatIndex}] ${e.code}: ${e.message}`),
+    ...(actingAudit?.lint?.warnings || []).slice(0, 12).map((w) => `- [WARN beat=${w.beatIndex}] ${w.code}: ${w.message}`),
+  ].join("\n");
+
+  const hintsBlock = reviewHints
+    ? [
+        reviewHints.telemetrySummary ? `## 声画遥测摘要\n${reviewHints.telemetrySummary}` : "",
+        Array.isArray(reviewHints.reviewFocusPoints) && reviewHints.reviewFocusPoints.length
+          ? `## 导演重点检查项\n${reviewHints.reviewFocusPoints.map((x) => `- ${x}`).join("\n")}`
+          : "",
+        Array.isArray(reviewHints.actingIssueHints) && reviewHints.actingIssueHints.length
+          ? `## 局部演技修复候选（onlyIssues）\n${reviewHints.actingIssueHints
+              .map((h) => `- beat[${h.beatIndex}] ${h.speaker}: ${h.issues.join("；")} -> 推荐表情=[${(h.recommendedExpressions || []).join(", ")}] 推荐动作=[${(h.recommendedMotions || []).join(", ")}]`)
+              .join("\n")}`
+          : "",
+      ].filter(Boolean).join("\n\n")
+    : "";
+
+  return [
+    {
+      role: "system",
+      content: [
+        "你是《BanG Dream! Our Notes》的总导演兼表演监修。",
+        "你的职责是在不破坏剧情主干与台词数量的前提下，对已完成的剧本做一轮高精度「导演审阅 + 外科手术补丁」。",
+        "重点审查：",
+        "1. 角色人格与口吻还原（OOC 检查）：是否有人说出了通用 AI 客服/心理咨询腔、违背性格的台词，或者使用了错误的称呼？只做轻量精准润色，禁止大段重写或删减 say beat。",
+        "2. 表情与动作语义匹配：是否有开心表情配难过台词、阴影/绝望表情配温暖日常、或张力冲突场次里听者还在傻笑？必须替换为下方该角色实际拥有的 expression / motion。",
+        "3. 听者反应与留白节制：沉默超过 4 句的台上听者是否需要一个细微 lookAt 或 expression；日常场次是否滥用了 shake/高频切近景；未关闭的 frame/postEffect 是否已收回。",
+        "4. 只输出一个 JSON 对象，不要 markdown 或额外解释。",
+        "5. 若通过 update 修改台词正文，多行换行统一使用 \\n，严禁用 / 或 \" / \" 表示换行。",
+        config?.llm?.systemPrompt || "",
+      ].filter(Boolean).join("\n"),
+    },
+    {
+      role: "user",
+      content: `## 用户原始需求
+${String(request?.prompt || plan?.event || "(无)").trim()}
+
+## 角色人设与可用资产（只能使用各自列出的 motion / expression）
+${castLines || "(无)"}
+
+${hintsBlock ? `${hintsBlock}\n\n` : ""}${findings ? `## 自动演出检查发现的问题\n${findings}\n\n` : ""}## 当前剧本时间线（索引从 0 开始，多行台词以 \\n 表示换行）
+${beatRows}
+
+## 输出 JSON 格式
+{
+  "passed": true,
+  "score": 90,
+  "summary": "简短中文总评（1~2 句）",
+  "issues": [
+    { "beatIndex": 4, "severity": "warning", "category": "acting|persona|camera|tts", "reason": "问题描述" }
+  ],
+  "patches": [
+    {
+      "beatIndex": 4,
+      "action": "update",
+      "fields": { "expression": "exp_serious01", "motion": "mtn_nod01", "text": "仅当台词明显OOC或说教时才改写" }
+    }
+  ]
+}
+注意：
+- action 仅限 "update" | "remove" | "insert_after"；绝对不要 remove any SAY or SCENE beat。
+- 如果剧本已足够贴合人设与演出规范，可返回 passed: true 且 patches: []。`,
+    },
+  ];
+};
+
+export const normalizeDirectorReviewResult = (raw) => {
+  const src = unwrap(raw);
+  if (!isObj(src)) {
+    return { passed: true, score: 80, summary: "", issues: [], patches: [] };
+  }
+  const issues = Array.isArray(src.issues)
+    ? src.issues
+        .filter((x) => isObj(x))
+        .map((x) => ({
+          beatIndex: Number.isInteger(Number(x.beatIndex)) ? Number(x.beatIndex) : -1,
+          severity: x.severity === "error" ? "error" : "warning",
+          category: s(x.category) || "acting",
+          reason: s(x.reason || x.message),
+        }))
+        .filter((x) => x.reason)
+    : [];
+  const patches = Array.isArray(src.patches)
+    ? src.patches
+        .filter((p) => isObj(p) && Number.isInteger(Number(p.beatIndex)))
+        .map((p) => ({
+          beatIndex: Number(p.beatIndex),
+          action: p.action === "remove" || p.action === "insert_after" ? p.action : "update",
+          ...(isObj(p.fields) ? { fields: p.fields } : {}),
+          ...(isObj(p.beat) ? { fields: p.beat } : {}),
+        }))
+    : [];
+  const scoreNum = Number(src.score);
+  return {
+    passed: typeof src.passed === "boolean" ? src.passed : patches.length === 0,
+    score: Number.isFinite(scoreNum) ? Math.max(0, Math.min(100, Math.round(scoreNum))) : 80,
+    summary: s(src.summary),
+    issues,
+    patches,
+  };
+};
+
+const ALLOWED_PATCH_FIELDS = new Set([
+  "text", "motion", "expression", "lookAt", "actions", "camera", "focus", "track",
+  "zoom", "zoomDuration", "emotion", "ttsCaption", "ttsSpeed", "specialScene",
+  "se", "bgm", "pause", "frameStop", "postEffectStop",
+]);
+
+export const applyDirectorReviewPatches = ({ doc, review, catalog = null, warnings = [] } = {}) => {
+  if (!doc || !Array.isArray(doc.beats)) return { doc, applied: 0 };
+  const normalized = normalizeDirectorReviewResult(review);
+  if (!normalized.patches.length) return { doc, applied: 0, review: normalized };
+
+  const out = structuredClone(doc);
+  const idx = catalog ? modelIndex(catalog) : null;
+  let applied = 0;
+
+  // Apply updates first, then removals/insertions sorted descending by beatIndex so indices remain stable.
+  const updates = normalized.patches.filter((p) => p.action === "update" && isObj(p.fields));
+  const structural = normalized.patches
+    .filter((p) => p.action === "remove" || p.action === "insert_after")
+    .sort((a, b) => b.beatIndex - a.beatIndex);
+
+  for (const p of updates) {
+    const beat = out.beats[p.beatIndex];
+    if (!isObj(beat)) continue;
+    const cid = beat.say || beat.action || "";
+    const castEntry = cid ? out.cast?.[cid] : null;
+    const model = idx && castEntry?.model ? idx.byId.get(castEntry.model) : null;
+    let touched = false;
+
+    for (const [k, v] of Object.entries(p.fields)) {
+      if (!ALLOWED_PATCH_FIELDS.has(k)) continue;
+      if (k === "text") {
+        if (!("say" in beat)) continue;
+        const nextText = normalizeDialogueLineBreaks(stripZeroWidthChars(String(v ?? ""))).trim();
+        if (!nextText) continue;
+        const prevText = normalizeDialogueLineBreaks(stripZeroWidthChars(String(beat.text ?? ""))).trim();
+        if (nextText !== prevText) {
+          beat.text = nextText;
+          // Only drop cached ttsText when spoken text substantively changed; preserve Irodori emoji ttsText otherwise.
+          if (typeof beat.ttsText === "string" && beat.ttsText) delete beat.ttsText;
+          touched = true;
+        } else if (nextText !== String(beat.text ?? "").trim()) {
+          beat.text = nextText;
+          touched = true;
+        }
+      } else if (k === "motion") {
+        const mVal = s(v);
+        if (!mVal) continue;
+        if (model?.motions?.length && !model.motions.some((m) => m === mVal || motionStem(m) === motionStem(mVal))) {
+          warnings.push(`director-review: ignored unknown motion "${mVal}" for ${cid}`);
+          continue;
+        }
+        if (!isCharacterSignatureMotionAllowed(mVal, {
+          character: model?.character, modelId: castEntry?.model, name: castEntry?.name,
+        })) {
+          warnings.push(`director-review: blocked character-exclusive motion "${mVal}" for ${cid}`);
+          continue;
+        }
+        beat.motion = mVal;
+        touched = true;
+      } else if (k === "expression") {
+        const eVal = s(v);
+        if (!eVal) continue;
+        if (model?.expressions?.length && !model.expressions.includes(eVal)) {
+          warnings.push(`director-review: ignored unknown expression "${eVal}" for ${cid}`);
+          continue;
+        }
+        beat.expression = eVal;
+        touched = true;
+      } else if (k === "actions") {
+        if (!Array.isArray(v)) continue;
+        const cleanActs = v.filter((a) => isObj(a) && s(a.cast) && out.cast?.[s(a.cast)]);
+        beat.actions = cleanActs.slice(0, 2);
+        touched = true;
+      } else if (k === "ttsCaption") {
+        beat.ttsCaption = sanitizeIrodoriCaption(String(v || ""));
+        touched = true;
+      } else if (k === "ttsSpeed") {
+        beat.ttsSpeed = clampIrodoriSpeed(v);
+        touched = true;
+      } else {
+        beat[k] = v;
+        touched = true;
+      }
+    }
+    if (touched) applied += 1;
+  }
+
+  for (const p of structural) {
+    if (p.beatIndex < 0 || p.beatIndex >= out.beats.length) continue;
+    const target = out.beats[p.beatIndex];
+    if (!isObj(target)) continue;
+    if (p.action === "remove") {
+      // Never delete dialogue, narration, or scene roots.
+      if ("say" in target || "narrate" in target || "scene" in target || "positions" in target) continue;
+      out.beats.splice(p.beatIndex, 1);
+      applied += 1;
+    } else if (p.action === "insert_after" && isObj(p.fields)) {
+      if ("say" in p.fields || "narrate" in p.fields || "scene" in p.fields) continue;
+      out.beats.splice(p.beatIndex + 1, 0, p.fields);
+      applied += 1;
+    }
+  }
+
+  return { doc: out, applied, review: normalized };
 };

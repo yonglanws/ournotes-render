@@ -81,6 +81,7 @@ test("config.yaml loads a voices.yaml file and an inline override", () => {
   const file = path.join(dir, "config.yaml");
   fs.writeFileSync(file, [
     "security: { allowPrivateServiceEndpoints: true }",
+    "story: { personaDirs: [] }",
     "tts:",
     "  baseUrl: http://127.0.0.1:9880",
     `  voicesFile: ${JSON.stringify(voicesFile)}`,

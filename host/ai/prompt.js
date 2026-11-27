@@ -5,7 +5,7 @@
 import { motionStems } from "../../scripts/lib/story-author/script.js";
 import { frameChoices, postEffectChoices, soundChoices, transitionChoices } from "../story/resourceGuide.js";
 import { budgetCount, dialogueBudgetFor, directionBudgetFor, gazeBudgetFor, OFFICIAL_TARGETS } from "./official-targets.js";
-import { dialoguePersonaPrompt } from "./personas.js";
+import { dialoguePersonaPrompt, matchPersona } from "./personas.js";
 import {
   formatCategorizedMusic, formatCategorizedSounds, formatCategorizedStages,
   selectPromptCharacterGroups, selectPromptSounds,
@@ -168,9 +168,11 @@ export const expressionListFor = (expressions) => {
 // A sheet matches by name, by a romanized alias, or by the character key inside a site model id
 // (`adv_live2d_nagi_018_...` + alias "nagi"). The first match wins, so a directory sheet can be overridden by an
 // explicit story.personas entry with the same name.
-export const personaEntryFor = (personas, model) => {
+export const personaEntryFor = (personas, model, opts = {}) => {
   const list = personas || [];
-  // an exact display-name match beats a romanized alias: 丰川祥子 is not 白祥 (the CRYCHIC-era sheet also says Sakiko)
+  if (!list.length || !model) return null;
+  const matched = matchPersona(list, model, opts);
+  if (matched) return matched;
   const exact = list.find((p) => p.name && (p.name === model.name || p.name === model.character));
   if (exact) return exact;
   const hay = `${model.id || ""} ${model.name || ""} ${model.character || ""}`.toLowerCase();

@@ -206,6 +206,67 @@ test("history and pipeline request fields are validated before the LLM is called
   assert.equal(calls, 0);
 });
 
+test("pipeline accepts hybrid and forwards directorReview and maxToolTurns to generateScript", async () => {
+  const output = tmpDir();
+  const seenLabels = [];
+  let sawDirectorReview = false;
+  const llm = {
+    available: true,
+    async chat(_msgs, opts) {
+      seenLabels.push(opts?.label || "chat");
+      return { content: JSON.stringify({ researchBrief: "核实完成。" }), toolCalls: [] };
+    },
+    async json(_msgs, opts) {
+      seenLabels.push(opts?.label || "json");
+      if (opts?.label === "cast") {
+        return { content: JSON.stringify({ title: "测试", event: "聊天", cast: [{ id: "a", model: "m_a", name: "角色甲" }] }) };
+      }
+      if (opts?.label === "dialogue") {
+        return {
+          content: JSON.stringify({
+            title: "测试",
+            turns: [{ speaker: "a", lines: ["今天天气不错。", "走吧。"] }],
+          }),
+        };
+      }
+      if (opts?.label === "storyboard") {
+        return {
+          content: JSON.stringify({
+            beats: [
+              { scene: "stage_a", positions: { a: "center" } },
+              { line: "l1", motion: "mtn_idle01_C", expression: "exp_idle01" },
+              { line: "l2", motion: "mtn_idle01_C", expression: "exp_idle01" },
+            ],
+          }),
+        };
+      }
+      if (opts?.label === "director-review") {
+        sawDirectorReview = true;
+        return { content: JSON.stringify({ passed: true, score: 92, summary: "ok", issues: [], patches: [] }) };
+      }
+      return { content: "{}" };
+    },
+  };
+  const cfg = configFor(output);
+  cfg.llm = { ...cfg.llm, pipeline: "staged", voiceDirection: false, polishDialogue: false, directorReview: false };
+  cfg.story = { ...cfg.story, targetMinutes: 0.3 };
+  const pipeline = new Pipeline({
+    config: cfg, catalog: stubCatalog(), llm, tts: null,
+    renderer: { async render() { throw new Error("must not render"); } }, logger: quietLogger(),
+  });
+  const out = await pipeline.generateScriptOnly({
+    prompt: "写一场对话",
+    pipeline: "hybrid",
+    directorReview: true,
+    maxToolTurns: 2,
+    maxLines: 4,
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.agentMode, "native");
+  assert.equal(sawDirectorReview, true, "request.directorReview=true must be forwarded through Pipeline");
+  assert.ok(seenLabels.includes("hybrid-explore"));
+});
+
 test("chat mode clamps the target length and puts the history into the story prompt", async () => {
   const output = tmpDir();
   const prompts = [];

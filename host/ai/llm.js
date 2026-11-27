@@ -16,7 +16,9 @@ const endpoint = (baseUrl) => {
 };
 
 export class LLMError extends Error {
-  constructor(message, { status = null, retryable = false, body = "", usage = null, content = "" } = {}) {
+  constructor(message, {
+    status = null, retryable = false, body = "", usage = null, content = "", toolCallingUnsupported = false,
+  } = {}) {
     super(message);
     this.name = "LLMError";
     this.status = status;
@@ -24,6 +26,7 @@ export class LLMError extends Error {
     this.body = body;
     this.usage = usage;
     this.content = content;
+    this.toolCallingUnsupported = Boolean(toolCallingUnsupported);
   }
 }
 
@@ -119,14 +122,27 @@ export class LLMClient {
     }
     const timer = setTimeout(() => controller.abort(new LLMError(`LLM request timed out after ${Math.round(timeout / 1000)} s`,
                                                               { retryable: true })), timeout);
+    const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
+    const serializedMessages = (Array.isArray(messages) ? messages : []).map((m) => {
+      if (!m || typeof m !== "object") return m;
+      const out = { role: m.role, content: m.content === undefined ? null : m.content };
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length) out.tool_calls = m.tool_calls;
+      if (m.tool_call_id != null) out.tool_call_id = String(m.tool_call_id);
+      if (m.name != null) out.name = String(m.name);
+      return out;
+    });
     const body = {
       model: this.config.model,
-      messages,
+      messages: serializedMessages,
       temperature: Number(opts.temperature ?? this.config.temperature ?? 0.85),
       max_tokens: Math.max(256, Number(opts.maxTokens ?? this.config.maxTokens ?? 8192)),
       stream: false,
     };
     if (opts.json) body.response_format = { type: "json_object" };
+    if (hasTools) {
+      body.tools = opts.tools;
+      if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
+    }
     // OpenAI-compatible thinking control; new-api maps it to the provider's own reasoning budget.
     const effort = String(opts.reasoningEffort ?? this.config.reasoningEffort ?? "").trim();
     if (effort) body.reasoning_effort = effort;
@@ -145,22 +161,52 @@ export class LLMClient {
     }
     if (!response.ok) {
       // Some gateways reject response_format; one retry without it is done by the caller's json fallback.
-      const retryable = response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500;
+      const toolUnsupported = hasTools &&
+        [400, 404, 422, 501].includes(response.status) &&
+        /tool|function_call|tool_choice|not support|unsupported|unrecognized|unknown field|invalid.*tool/i.test(text);
+      const retryable = !toolUnsupported &&
+        (response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500);
       const hint = response.status === 401 || response.status === 403 ? " (check llm.apiKeyEnv)" : "";
-      throw new LLMError(`LLM HTTP ${response.status}${hint}: ${text.slice(0, 300)}`,
-                         { status: response.status, retryable, body: text.slice(0, 2000) });
+      throw new LLMError(`LLM HTTP ${response.status}${hint}: ${text.slice(0, 300)}`, {
+        status: response.status,
+        retryable,
+        body: text.slice(0, 2000),
+        toolCallingUnsupported: toolUnsupported,
+      });
     }
     let data;
     try { data = JSON.parse(text); } catch { throw new LLMError(`LLM returned non-JSON: ${text.slice(0, 200)}`, { retryable: true }); }
-    if (data?.choices?.[0]?.finish_reason === "length")
+    const choice = data?.choices?.[0];
+    const finishReason = choice?.finish_reason || null;
+    if (finishReason === "length")
       throw new LLMError("LLM answer was truncated (finish_reason=length); retrying with a larger maxTokens", {
         retryable: true, usage: data.usage || null,
-        content: String(data?.choices?.[0]?.message?.content || "").slice(0, 20_000),
+        content: String(choice?.message?.content || "").slice(0, 20_000),
       });
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== "string" || !content.trim())
+    const rawToolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+    const toolCalls = rawToolCalls
+      .filter((tc) => tc && typeof tc === "object" && tc.function && typeof tc.function.name === "string")
+      .map((tc, idx) => ({
+        id: String(tc.id || `call_${idx + 1}`),
+        type: "function",
+        function: {
+          name: tc.function.name,
+          arguments: typeof tc.function.arguments === "string"
+            ? tc.function.arguments
+            : JSON.stringify(tc.function.arguments ?? {}),
+        },
+      }));
+    const rawContent = choice?.message?.content;
+    const content = typeof rawContent === "string" ? rawContent.trim() : "";
+    if (!content && !toolCalls.length)
       throw new LLMError("LLM returned an empty answer", { retryable: true });
-    return { content: content.trim(), usage: data.usage || null, model: data.model || this.config.model };
+    return {
+      content,
+      ...(toolCalls.length ? { toolCalls } : {}),
+      ...(finishReason ? { finishReason } : {}),
+      usage: data.usage || null,
+      model: data.model || this.config.model,
+    };
   }
 
   // JSON answer: tries json mode, then a plain call (some gateways reject response_format).

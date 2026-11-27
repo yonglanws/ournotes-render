@@ -54,10 +54,19 @@ const historyOf = (request) => {
 
 const pipelineOf = (request) => {
   if (request.pipeline == null || request.pipeline === "") return undefined;
-  if (request.pipeline !== "single" && request.pipeline !== "staged") {
-    throw new PipelineError('pipeline must be "single" or "staged"', { status: 400, code: "bad_request" });
+  if (request.pipeline !== "single" && request.pipeline !== "staged" &&
+      request.pipeline !== "agent" && request.pipeline !== "hybrid") {
+    throw new PipelineError('pipeline must be "single", "staged", "agent", or "hybrid"', { status: 400, code: "bad_request" });
   }
   return request.pipeline;
+};
+
+const maxToolTurnsOf = (request) => {
+  const raw = request.maxToolTurns ?? request.agentMaxSteps;
+  if (raw == null || raw === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return undefined;
+  return Math.max(1, Math.min(40, Math.round(n)));
 };
 
 const targetMinutesOf = (request, config, mode) => {
@@ -188,6 +197,8 @@ export class Pipeline {
       mode,
       history: historyOf(request),
       pipeline: pipelineOf(request),
+      ...(typeof request.directorReview === "boolean" ? { directorReview: request.directorReview } : {}),
+      ...(maxToolTurnsOf(request) !== undefined ? { maxToolTurns: maxToolTurnsOf(request) } : {}),
       targetMinutes: targetMinutesOf(request, this.config, mode),
       maxLines: maxLinesOf(request, this.config.story?.maxLines),
     };
@@ -195,7 +206,9 @@ export class Pipeline {
     const out = await generateScript({ llm: this.llm, catalog, request: req, config: this.config, logger: this.logger,
       retriever: this._getRetriever(), signal });
     return { ok: true, script: out.doc, warnings: out.warnings || [], usage: out.usage || null,
-      stages: out.stages ?? null, plan: out.plan ?? null, dialogue: out.dialogue ?? null };
+      stages: out.stages ?? null, plan: out.plan ?? null, dialogue: out.dialogue ?? null,
+      directorReview: out.directorReview ?? null, actingReport: out.actingReport ?? null,
+      toolCalls: out.toolCalls ?? null, agentMode: out.agentMode ?? null, agentSteps: out.agentSteps ?? null };
   }
 
   // A site-format site (a downloaded bdon site) has no product story to compose over. The complete path is instead:
@@ -212,6 +225,8 @@ export class Pipeline {
       mode,
       history: historyOf(request),
       pipeline: pipelineOf(request),
+      ...(typeof request.directorReview === "boolean" ? { directorReview: request.directorReview } : {}),
+      ...(maxToolTurnsOf(request) !== undefined ? { maxToolTurns: maxToolTurnsOf(request) } : {}),
       targetMinutes: targetMinutesOf(request, this.config, mode),
       maxLines: maxLinesOf(request, this.config.story?.maxLines),
       tts: request.tts !== false,
@@ -359,6 +374,8 @@ export class Pipeline {
       mode,
       history: historyOf(request),
       pipeline: pipelineOf(request),
+      ...(typeof request.directorReview === "boolean" ? { directorReview: request.directorReview } : {}),
+      ...(maxToolTurnsOf(request) !== undefined ? { maxToolTurns: maxToolTurnsOf(request) } : {}),
       targetMinutes: targetMinutesOf(request, this.config, mode),
       maxLines: maxLinesOf(request, this.config.story?.maxLines),
       tts: request.tts !== false,
@@ -403,12 +420,17 @@ export class Pipeline {
         script = out.script;
         doc = out.doc;
         warnings = out.warnings || [];
-        // Staged/single AI diagnostics for run-to-run comparison; additive only.
+        // Staged/single/hybrid AI diagnostics for run-to-run comparison; additive only.
         diagnostics = {
           stages: out.stages ?? null,
           plan: out.plan ?? null,
           dialogue: out.dialogue ?? null,
           usage: out.usage ?? null,
+          ...(out.directorReview ? { directorReview: out.directorReview } : {}),
+          ...(out.actingReport ? { actingReport: out.actingReport } : {}),
+          ...(out.toolCalls ? { toolCalls: out.toolCalls } : {}),
+          ...(out.agentMode ? { agentMode: out.agentMode } : {}),
+          ...(out.agentSteps != null ? { agentSteps: out.agentSteps } : {}),
         };
       }
 
