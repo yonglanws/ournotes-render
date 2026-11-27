@@ -1,0 +1,17 @@
+[package]
+name = "ournotes-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone native Rust CLI exporter (ournotes-export-rs) with NAPI parity"
+
+[[bin]]
+name = "ournotes-export-rs"
+path = "src/main.rs"
+
+[dependencies]
+ournotes-audio = { path = "../ournotes-audio" }
+ournotes-core = { path = "../ournotes-core" }
+ournotes-encode = { path = "../ournotes-encode" }
+serde_json = "1"

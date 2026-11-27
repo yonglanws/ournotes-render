@@ -8,6 +8,8 @@ import { RecordingAudio } from "./recording-audio.js";
 import { StorySession } from "/src/story/session.js";
 import { applyRenderSessionPatches } from "./sitePatches.js";
 import { postWithRetry } from "/host/render/fetchRetry.js";
+import { GpuYuv420Converter, fastYield } from "/host/render/gpuYuv420.js";
+import { RawFrameBufferPool, RawFramePipeSender } from "/host/render/rawFramePool.js";
 import { StreamingMp4Muxer } from "/host/render/mp4Muxer.js";
 
 const mapLimit = async (items, limit, fn) => {
@@ -333,6 +335,132 @@ const blobOf = (canvas, quality) => new Promise((resolve, reject) =>
   canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("the canvas returned no JPEG"))), "image/jpeg", quality));
 
 const MAX_IN_FLIGHT = 3;
+const KIND_WRITE_FILE_AT = 1;
+const KIND_PIPE_FRAME = 2;
+const KIND_REPEAT_FRAME = 3;
+const U64_APPEND = 0xffff_ffff_ffff_ffffn;
+
+const buildBridgePacket = (streamId, kind, flags, offsetOrCount, payload = null) => {
+  const payLen = payload ? payload.byteLength : 0;
+  const pkt = new Uint8Array(16 + payLen);
+  const dv = new DataView(pkt.buffer);
+  dv.setUint32(0, streamId >>> 0, true);
+  pkt[4] = kind & 0xff;
+  pkt[5] = flags & 0xff;
+  dv.setBigUint64(8, BigInt(offsetOrCount), true);
+  if (payload && payLen > 0) pkt.set(payload, 16);
+  return pkt;
+};
+
+const connectRustBridge = async () => {
+  let info = null;
+  try {
+    const r = await fetch("/bridge/binary-stream-endpoint");
+    if (!r.ok) return null;
+    info = await r.json();
+  } catch {
+    return null;
+  }
+  if (!info?.ok || info.backend !== "rust" || !info.wsUrl || typeof WebSocket !== "function") {
+    return null;
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let closingIntentionally = false;
+    let streamError = null;
+    const ackQueue = [];
+    const ws = new WebSocket(info.wsUrl);
+    ws.binaryType = "arraybuffer";
+
+    const failWaiters = (err) => {
+      if (!streamError) streamError = err;
+      while (ackQueue.length) {
+        ackQueue.shift().reject(err);
+      }
+    };
+
+    ws.onopen = () => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        ws,
+        getError: () => streamError,
+        sendControl(cmd) {
+          if (streamError) return Promise.reject(streamError);
+          if (ws.readyState !== WebSocket.OPEN) {
+            return Promise.reject(new Error("rust bridge websocket not open"));
+          }
+          return new Promise((res, rej) => {
+            ackQueue.push({ resolve: res, reject: rej });
+            ws.send(JSON.stringify(cmd));
+          });
+        },
+        sendBinary(pkt) {
+          if (streamError) throw streamError;
+          if (ws.readyState !== WebSocket.OPEN) {
+            throw new Error("rust bridge websocket not open");
+          }
+          ws.send(pkt);
+        },
+        async waitDrain(limitBytes = 16 * 1024 * 1024) {
+          while (!streamError && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > limitBytes) {
+            await fastYield();
+          }
+          if (streamError) throw streamError;
+          if (!closingIntentionally && ws.readyState !== WebSocket.OPEN) {
+            throw new Error("rust bridge websocket closed unexpectedly");
+          }
+        },
+        close() {
+          closingIntentionally = true;
+          while (ackQueue.length) {
+            ackQueue.shift().reject(new Error("rust bridge websocket closed"));
+          }
+          try { if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(); } catch { /* ignore */ }
+        },
+      });
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== "string") return;
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (!msg) return;
+      if (msg.op === "async-error" || (msg.ok === false && ackQueue.length === 0)) {
+        failWaiters(new Error(msg.error || "rust bridge async write error"));
+        return;
+      }
+      const pending = ackQueue.shift();
+      if (msg.ok === false) {
+        const err = new Error(msg.error || "rust bridge error");
+        if (pending) pending.reject(err);
+        else failWaiters(err);
+      } else if (pending) {
+        pending.resolve(msg);
+      }
+    };
+
+    ws.onerror = () => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+        return;
+      }
+      failWaiters(new Error("rust bridge websocket error"));
+    };
+
+    ws.onclose = () => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+        return;
+      }
+      if (!closingIntentionally) {
+        failWaiters(new Error("rust bridge websocket closed unexpectedly"));
+      }
+    };
+  });
+};
 
 const getGlRenderer = (gl) => {
   if (!gl) return "";
@@ -344,7 +472,7 @@ const getGlRenderer = (gl) => {
   }
 };
 
-const probeWebCodecs = async ({ width, height, fps, captureMode, gpu, gl, watermark }) => {
+const probeWebCodecs = async ({ width, height, fps, captureMode, videoCodec = "h264", gpu, gl, watermark }) => {
   const mode = String(captureMode || "auto").toLowerCase();
   if (mode === "pipe" || watermark) return { useWebCodecs: false };
   if (typeof VideoEncoder !== "function" || typeof VideoFrame !== "function") return { useWebCodecs: false };
@@ -358,14 +486,17 @@ const probeWebCodecs = async ({ width, height, fps, captureMode, gpu, gl, waterm
     if (isLinux && (!gpu || /nvidia/i.test(glRenderer))) return { useWebCodecs: false };
   }
   const bitrate = Math.max(1_500_000, Math.round(width * height * fps * 0.18));
-  const codecs = ["avc1.640028", "avc1.4d4028", "avc1.42e028"];
+  const wantHevc = String(videoCodec || "").toLowerCase() === "hevc" || String(videoCodec || "").toLowerCase() === "h265";
+  const codecs = wantHevc
+    ? ["hvc1.1.6.L123.B0", "hev1.1.6.L123.B0", "avc1.640028", "avc1.4d4028", "avc1.42e028"]
+    : ["avc1.640028", "avc1.4d4028", "avc1.42e028"];
   for (const codec of codecs) {
     try {
       const support = await VideoEncoder.isConfigSupported({
         codec, width, height, bitrate, framerate: fps, hardwareAcceleration: "prefer-hardware",
       });
       if (!support?.supported || support.config?.hardwareAcceleration !== "prefer-hardware") continue;
-      // Speed & hardware verification probe on 5 synthetic frames.
+      // 2 warmup frames + flush followed by 5 timed frames (realtime latencyMode skips B-frame reorder stalls).
       const probeCanvas = Object.assign(document.createElement("canvas"), { width, height });
       const ctx = probeCanvas.getContext("2d", { alpha: false });
       let chunks = 0;
@@ -376,13 +507,22 @@ const probeWebCodecs = async ({ width, height, fps, captureMode, gpu, gl, waterm
       });
       enc.configure({
         codec, width, height, bitrate, framerate: fps,
-        hardwareAcceleration: "prefer-hardware", latencyMode: "quality",
+        hardwareAcceleration: "prefer-hardware", latencyMode: "realtime",
       });
+      for (let w = 0; w < 2; w++) {
+        ctx.fillStyle = `rgb(${w * 30}, 32, 64)`;
+        ctx.fillRect(0, 0, width, height);
+        const wvf = new VideoFrame(probeCanvas, { timestamp: Math.round((w * 1_000_000) / fps) });
+        enc.encode(wvf, { keyFrame: w === 0 });
+        wvf.close();
+      }
+      await enc.flush();
+      chunks = 0;
       const t0 = performance.now();
       for (let i = 0; i < 5; i++) {
         ctx.fillStyle = `rgb(${i * 40}, 64, 128)`;
         ctx.fillRect(0, 0, width, height);
-        const vf = new VideoFrame(probeCanvas, { timestamp: Math.round((i * 1_000_000) / fps) });
+        const vf = new VideoFrame(probeCanvas, { timestamp: Math.round(((i + 2) * 1_000_000) / fps) });
         enc.encode(vf, { keyFrame: i === 0 });
         vf.close();
       }
@@ -394,7 +534,14 @@ const probeWebCodecs = async ({ width, height, fps, captureMode, gpu, gl, waterm
         console.log(`WebCodecs probe too slow (${elapsed.toFixed(1)} ms for 5 frames); keeping image2pipe`);
         return { useWebCodecs: false };
       }
-      return { useWebCodecs: true, codec, bitrate };
+      const codecFamily = codec.startsWith("hvc") || codec.startsWith("hev") ? "hevc" : "avc";
+      return {
+        useWebCodecs: true,
+        codec,
+        codecFamily,
+        bitrate,
+        gpuYuvSupported: GpuYuv420Converter.isSupportedDimensions(width, height),
+      };
     } catch { /* try next codec */ }
   }
   if (mode === "webcodecs") {
@@ -439,10 +586,186 @@ const createPipeCapture = ({ jobId, canvas, width, height, quality }) => {
   };
 };
 
-const createWebCodecsCapture = async ({ jobId, canvas, width, height, fps, codec, bitrate }) => {
-  const muxer = new StreamingMp4Muxer({ width, height, fps });
-  await post(`/job/${encodeURIComponent(jobId)}/mp4start`, muxer.headerBytes(),
-             { "content-type": "application/octet-stream" }, { label: "mp4start", attempts: 3 });
+const createRustWsPipeCapture = async ({
+  pipeVideoFile, canvas, width, height, fps, videoCodec = "h264", encoder = "auto", crf = 20, preset = "veryfast",
+}) => {
+  if (!pipeVideoFile || !GpuYuv420Converter.isSupportedDimensions(width, height)) return null;
+  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 3 });
+  if (!gpuYuv) return null;
+  const bridge = await connectRustBridge();
+  if (!bridge) {
+    gpuYuv.dispose();
+    return null;
+  }
+  const streamId = 2;
+  try {
+    await bridge.sendControl({
+      op: "open-pipe",
+      streamId,
+      outputPath: pipeVideoFile,
+      width,
+      height,
+      fps,
+      format: "yuv420p",
+      codec: videoCodec === "hevc" ? "hevc" : "h264",
+      encoder,
+      crf,
+      preset,
+      faststart: false,
+      lowPower: true,
+      dedup: true,
+    });
+  } catch (e) {
+    console.warn(`Rust WS pipe open failed (${e.message}); falling back to HTTP pipe`);
+    bridge.close();
+    gpuYuv.dispose();
+    return null;
+  }
+
+  let aborted = false;
+  const sender = new RawFramePipeSender({
+    frameBytes: gpuYuv.frameByteLength,
+    headerBytes: 16,
+    maxInFlight: 1,
+    deduplicate: true,
+    writeHeader(packetBuf) {
+      const dv = new DataView(packetBuf.buffer, packetBuf.byteOffset, 16);
+      dv.setUint32(0, streamId >>> 0, true);
+      packetBuf[4] = KIND_PIPE_FRAME;
+      packetBuf[5] = 2; // dedup flag
+      packetBuf[6] = 0;
+      packetBuf[7] = 0;
+      dv.setBigUint64(8, 1n, true);
+    },
+    async sendBatch(packetPayload) {
+      if (aborted) return;
+      await bridge.waitDrain(16 * 1024 * 1024);
+      if (aborted) return;
+      bridge.sendBinary(packetPayload);
+    },
+    async sendRepeat(count) {
+      if (aborted || count <= 0) return;
+      await bridge.waitDrain(16 * 1024 * 1024);
+      if (aborted) return;
+      bridge.sendBinary(buildBridgePacket(streamId, KIND_REPEAT_FRAME, 0, BigInt(count)));
+    },
+  });
+
+  return {
+    mode: "rust-ws-pipe",
+    gpuYuv: true,
+    async capture(_index) {
+      if (bridge.getError()) throw bridge.getError();
+      const reuse = gpuYuv.pending.length >= gpuYuv.pboCount ? sender.acquireSingle() : null;
+      const ready = await gpuYuv.enqueueAsync(canvas, null, reuse);
+      if (ready) await sender.pushFrame(ready.data);
+      else if (reuse) sender.pool.releaseSingle(reuse);
+    },
+    async finish() {
+      try {
+        const tail = await gpuYuv.drainAllAsync(() => sender.acquireSingle());
+        for (const item of tail) {
+          await sender.pushFrame(item.data);
+        }
+        await sender.finish();
+        await bridge.waitDrain(0);
+        await bridge.sendControl({ op: "close", streamId });
+      } finally {
+        await sender.dispose();
+        gpuYuv.dispose();
+        bridge.close();
+      }
+    },
+    abort() {
+      aborted = true;
+      void sender.dispose();
+      try { bridge.sendControl({ op: "abort", streamId }).catch(() => {}); } catch { /* ignore */ }
+      gpuYuv.dispose();
+      bridge.close();
+    },
+  };
+};
+
+const createRawHttpPipeCapture = ({ jobId, canvas, width, height }) => {
+  if (!GpuYuv420Converter.isSupportedDimensions(width, height)) return null;
+  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 2 });
+  if (!gpuYuv) return null;
+  const rawUrl = `/job/${encodeURIComponent(jobId)}/rawframe`;
+  const repeatUrl = `/job/${encodeURIComponent(jobId)}/frame-repeat`;
+  let aborted = false;
+
+  const sender = new RawFramePipeSender({
+    frameBytes: gpuYuv.frameByteLength,
+    headerBytes: 0,
+    maxInFlight: 1,
+    deduplicate: true,
+    async sendBatch(payload) {
+      if (aborted) return;
+      await post(rawUrl, payload, { "content-type": "application/octet-stream" }, { label: "rawframe", attempts: 3 });
+    },
+    async sendRepeat(count) {
+      if (aborted || count <= 0) return;
+      await post(repeatUrl, JSON.stringify({ count }), { "content-type": "application/json" }, { label: "frame-repeat", attempts: 3 });
+    },
+  });
+
+  return {
+    mode: "raw-http-pipe",
+    gpuYuv: true,
+    async capture(_index) {
+      const reuse = gpuYuv.pending.length >= gpuYuv.pboCount ? sender.acquireSingle() : null;
+      const ready = await gpuYuv.enqueueAsync(canvas, null, reuse);
+      if (ready) await sender.pushFrame(ready.data);
+      else if (reuse) sender.pool.releaseSingle(reuse);
+    },
+    async finish() {
+      try {
+        const tail = await gpuYuv.drainAllAsync(() => sender.acquireSingle());
+        for (const item of tail) {
+          await sender.pushFrame(item.data);
+        }
+        await sender.finish();
+      } finally {
+        await sender.dispose();
+        gpuYuv.dispose();
+      }
+    },
+    abort() {
+      aborted = true;
+      void sender.dispose();
+      gpuYuv.dispose();
+    },
+  };
+};
+
+const createWebCodecsCapture = async ({
+  jobId, canvas, width, height, fps, codec, codecFamily = "avc", bitrate, mp4File = "", useRustExporter = true,
+}) => {
+  const muxer = new StreamingMp4Muxer({ width, height, fps, codec: codecFamily });
+  let bridge = null;
+  const wsStreamId = 1;
+  if (useRustExporter !== false && mp4File) {
+    bridge = await connectRustBridge();
+    if (bridge) {
+      try {
+        await bridge.sendControl({ op: "open-file", streamId: wsStreamId, path: mp4File, truncate: true });
+        bridge.sendBinary(buildBridgePacket(wsStreamId, KIND_WRITE_FILE_AT, 0, 0n, muxer.headerBytes()));
+      } catch (e) {
+        console.warn(`Rust WS open-file failed (${e.message}); falling back to HTTP mp4 chunk upload`);
+        bridge.close();
+        bridge = null;
+      }
+    }
+  }
+  if (!bridge) {
+    await post(`/job/${encodeURIComponent(jobId)}/mp4start`, muxer.headerBytes(),
+               { "content-type": "application/octet-stream" }, { label: "mp4start", attempts: 3 });
+  }
+
+  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 3 });
+  const i420Pool = gpuYuv
+    ? new RawFrameBufferPool({ frameBytes: gpuYuv.frameByteLength, batchFrames: 1, maxSinglePoolSize: 5 })
+    : null;
   let chunkChain = Promise.resolve();
   let encError = null;
   let queuedChunks = 0;
@@ -456,6 +779,14 @@ const createWebCodecsCapture = async ({ jobId, canvas, width, height, fps, codec
         isKey: chunk.type === "key",
         decoderConfig: meta?.decoderConfig || null,
       });
+      if (bridge) {
+        try {
+          bridge.sendBinary(buildBridgePacket(wsStreamId, KIND_WRITE_FILE_AT, 0, U64_APPEND, sampleBytes));
+        } catch (e) {
+          if (!encError) encError = e;
+        }
+        return;
+      }
       queuedChunks++;
       const sendOp = chunkChain.then(() =>
         post(`/job/${encodeURIComponent(jobId)}/mp4chunk`, sampleBytes,
@@ -471,17 +802,54 @@ const createWebCodecsCapture = async ({ jobId, canvas, width, height, fps, codec
   });
   encoder.configure({
     codec, width, height, bitrate, framerate: fps,
-    hardwareAcceleration: "prefer-hardware", latencyMode: "quality",
+    hardwareAcceleration: "prefer-hardware", latencyMode: "realtime",
   });
   const gop = Math.max(1, fps * 2);
 
+  const encodeI420Frame = (i420Bytes, index) => {
+    const vf = new VideoFrame(i420Bytes, {
+      format: "I420",
+      codedWidth: width,
+      codedHeight: height,
+      timestamp: Math.round((index * 1_000_000) / fps),
+      colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false },
+    });
+    try {
+      encoder.encode(vf, { keyFrame: index % gop === 0 });
+    } finally {
+      vf.close();
+    }
+  };
+
   return {
     mode: "webcodecs",
+    gpuYuv: !!gpuYuv,
+    videoCodec: codecFamily,
     async capture(index) {
       if (encError) throw encError;
-      while (encoder.encodeQueueSize >= MAX_IN_FLIGHT || queuedChunks >= MAX_IN_FLIGHT * 2) {
-        await new Promise((r) => setTimeout(r, 2));
+      if (bridge?.getError()) throw bridge.getError();
+      while (
+        encoder.encodeQueueSize >= MAX_IN_FLIGHT ||
+        queuedChunks >= MAX_IN_FLIGHT * 2 ||
+        (bridge && bridge.ws.bufferedAmount > 8 * 1024 * 1024)
+      ) {
+        await fastYield();
         if (encError) throw encError;
+        if (bridge?.getError()) throw bridge.getError();
+      }
+      if (gpuYuv) {
+        const reuse = gpuYuv.pending.length >= gpuYuv.pboCount ? i420Pool.acquireSingle() : null;
+        const ready = await gpuYuv.enqueueAsync(canvas, index, reuse);
+        if (ready) {
+          try {
+            encodeI420Frame(ready.data, ready.meta);
+          } finally {
+            i420Pool.releaseSingle(ready.data);
+          }
+        } else if (reuse) {
+          i420Pool.releaseSingle(reuse);
+        }
+        return;
       }
       const vf = new VideoFrame(canvas, { timestamp: Math.round((index * 1_000_000) / fps) });
       try {
@@ -491,33 +859,87 @@ const createWebCodecsCapture = async ({ jobId, canvas, width, height, fps, codec
       }
     },
     async finish() {
-      await encoder.flush();
-      if (encoder.state !== "closed") encoder.close();
-      await chunkChain;
-      if (encError) throw encError;
-      const { moov, mdatSizeOffset, mdatSizeBytes } = muxer.finish();
-      const payload = new Uint8Array(8 + moov.length);
-      payload.set(mdatSizeBytes, 0);
-      payload.set(moov, 8);
-      await post(`/job/${encodeURIComponent(jobId)}/mp4finish`, payload,
-        { "content-type": "application/octet-stream", "x-mdat-size-offset": String(mdatSizeOffset) },
-        { label: "mp4finish", attempts: 3 });
+      try {
+        if (gpuYuv) {
+          const tail = await gpuYuv.drainAllAsync(() => i420Pool.acquireSingle());
+          for (const item of tail) {
+            if (encError) throw encError;
+            if (bridge?.getError()) throw bridge.getError();
+            while (
+              encoder.encodeQueueSize >= MAX_IN_FLIGHT ||
+              (bridge && bridge.ws.bufferedAmount > 8 * 1024 * 1024)
+            ) {
+              await fastYield();
+              if (encError) throw encError;
+              if (bridge?.getError()) throw bridge.getError();
+            }
+            try {
+              encodeI420Frame(item.data, item.meta);
+            } finally {
+              i420Pool.releaseSingle(item.data);
+            }
+          }
+        }
+        await encoder.flush();
+        if (encoder.state !== "closed") encoder.close();
+        await chunkChain;
+        if (encError) throw encError;
+        if (bridge?.getError()) throw bridge.getError();
+        const { moov, mdatSizeOffset, mdatSizeBytes } = muxer.finish();
+        if (bridge) {
+          bridge.sendBinary(buildBridgePacket(wsStreamId, KIND_WRITE_FILE_AT, 0, U64_APPEND, moov));
+          bridge.sendBinary(buildBridgePacket(wsStreamId, KIND_WRITE_FILE_AT, 0, BigInt(mdatSizeOffset), mdatSizeBytes));
+          await bridge.waitDrain(0);
+          await bridge.sendControl({ op: "close", streamId: wsStreamId });
+        } else {
+          const payload = new Uint8Array(8 + moov.length);
+          payload.set(mdatSizeBytes, 0);
+          payload.set(moov, 8);
+          await post(`/job/${encodeURIComponent(jobId)}/mp4finish`, payload,
+            { "content-type": "application/octet-stream", "x-mdat-size-offset": String(mdatSizeOffset) },
+            { label: "mp4finish", attempts: 3 });
+        }
+      } finally {
+        i420Pool?.dispose();
+        gpuYuv?.dispose();
+        bridge?.close();
+      }
     },
     abort() {
       try { if (encoder.state !== "closed") encoder.close(); } catch { /* ignore */ }
+      try { bridge?.sendControl({ op: "abort", streamId: wsStreamId }).catch(() => {}); } catch { /* ignore */ }
+      i420Pool?.dispose();
+      gpuYuv?.dispose();
+      bridge?.close();
     },
   };
 };
 
-const createCapturePipeline = async ({ jobId, canvas, width, height, fps, quality, captureMode, gpu, gl, watermark,
-                                        probeOverride = null }) => {
-  const probe = probeOverride || await probeWebCodecs({ width, height, fps, captureMode, gpu, gl, watermark });
+const createCapturePipeline = async ({
+  jobId, canvas, width, height, fps, quality, captureMode, videoCodec = "h264", encoder = "auto",
+  crf = 20, preset = "veryfast", gpu, gl, watermark, mp4File = "", pipeVideoFile = "",
+  rawHttpPipe = false, useRustExporter = true, probeOverride = null,
+}) => {
+  const probe = probeOverride || await probeWebCodecs({ width, height, fps, captureMode, videoCodec, gpu, gl, watermark });
   if (probe.useWebCodecs) {
     try {
-      return await createWebCodecsCapture({ jobId, canvas, width, height, fps, codec: probe.codec, bitrate: probe.bitrate });
+      return await createWebCodecsCapture({
+        jobId, canvas, width, height, fps,
+        codec: probe.codec, codecFamily: probe.codecFamily || "avc", bitrate: probe.bitrate, mp4File, useRustExporter,
+      });
     } catch (e) {
-      console.warn(`WebCodecs init failed (${e.message}); falling back to image2pipe`);
+      console.warn(`WebCodecs init failed (${e.message}); falling back to pipe capture`);
     }
+  }
+  if (useRustExporter !== false && !watermark && pipeVideoFile) {
+    const wsPipe = await createRustWsPipeCapture({
+      pipeVideoFile, canvas, width, height, fps, videoCodec, encoder, crf, preset,
+    }).catch(() => null);
+    if (wsPipe) return wsPipe;
+  }
+  if (rawHttpPipe && !watermark) {
+    const rawHttp = createRawHttpPipeCapture({ jobId, canvas, width, height });
+    if (rawHttp) return rawHttp;
   }
   return createPipeCapture({ jobId, canvas, width, height, quality });
 };
@@ -770,12 +1192,19 @@ export const run = async (job, warmState = null) => {
   }
   const quality = Math.max(0.3, Math.min(1, (job.jpegQuality || 98) / 100));
   const captureMode = job.captureMode || "auto";
+  const videoCodec = job.videoCodec || "h264";
   const watermark = job.watermark || "";
-  const probeKey = `${width}x${height}@${outFps}:${captureMode}:${!!job.gpu}`;
+  const probeKey = `${width}x${height}@${outFps}:${captureMode}:${videoCodec}:${!!job.gpu}`;
   const probeOverride = (!watermark && warmState?.probeKey === probeKey) ? warmState.probe : null;
   const capture = await createCapturePipeline({
     jobId: job.jobId, canvas, width, height, fps: outFps, quality,
-    captureMode, gpu: !!job.gpu, gl, watermark, probeOverride,
+    captureMode, videoCodec, encoder: job.encoder || "auto",
+    crf: job.crf ?? 20, preset: job.preset || "veryfast",
+    gpu: !!job.gpu, gl, watermark,
+    mp4File: job.mp4File || "", pipeVideoFile: job.pipeVideoFile || "",
+    rawHttpPipe: !!job.rawHttpPipe,
+    useRustExporter: job.useRustExporter !== false,
+    probeOverride,
   });
   let frames = 0, steps = 0, ended = false, storySeconds = 0, videoStart = null;
   try {
@@ -829,7 +1258,8 @@ export const run = async (job, warmState = null) => {
   console.log(`job ${job.jobId}: ${frames} frames, ${ended ? "ended" : "stopped at the limit"}, ${events.length} audio events`);
   return { frames, fps: outFps, width, height, ended, storySeconds: Math.round(storySeconds * 1000) / 1000,
            videoStart: Math.round(start * 1000) / 1000, events, cues, lines, timeline,
-           captureMode: capture.mode, seconds };
+           captureMode: capture.mode, gpuYuv: !!capture.gpuYuv, videoCodec: capture.videoCodec || videoCodec,
+           seconds };
 };
 
 export const runWarm = async (warmId) => {
@@ -841,6 +1271,7 @@ export const runWarm = async (warmId) => {
   const fps = Math.max(1, Math.min(30, Math.round(cfg.fps || 30)));
   const outFps = 30 % fps === 0 ? fps : 30;
   const captureMode = cfg.captureMode || "auto";
+  const videoCodec = cfg.videoCodec || "h264";
   const gpu = !!cfg.gpu;
   const warmedFonts = new Set();
   const enginePromise = cfg.siteEngine
@@ -851,11 +1282,11 @@ export const runWarm = async (warmId) => {
     : Promise.resolve(null);
   const fontsPromise = preloadBrowserFonts(null, warmedFonts).catch(() => {});
   const { canvas, gl } = createGlContext(width, height);
-  const probeKey = `${width}x${height}@${outFps}:${captureMode}:${gpu}`;
+  const probeKey = `${width}x${height}@${outFps}:${captureMode}:${videoCodec}:${gpu}`;
   // Load modules and webfonts before probing WebCodecs so main-thread parse/decode work does not skew probe timing.
   const [engine] = await Promise.all([enginePromise, fontsPromise]);
   const probeResult = await probeWebCodecs({
-    width, height, fps: outFps, captureMode, gpu, gl, watermark: "",
+    width, height, fps: outFps, captureMode, videoCodec, gpu, gl, watermark: "",
   }).catch(() => null);
   const warmState = { engine, canvas, gl, warmedFonts, probeKey, probe: probeResult };
 

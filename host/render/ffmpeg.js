@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { setRustExporterFfmpeg } from "../export/rustExporter.js";
 
 const require = createRequire(import.meta.url);
 
@@ -29,7 +30,12 @@ export const validateFfmpeg = (explicit = "") => {
 };
 
 let binary = null;
-export const configureFfmpeg = (explicit = "") => (binary = validateFfmpeg(explicit));
+export const getConfiguredFfmpeg = () => binary;
+export const configureFfmpeg = (explicit = "") => {
+  binary = validateFfmpeg(explicit);
+  setRustExporterFfmpeg(binary);
+  return binary;
+};
 
 export const runFfmpeg = (args, { signal = null, onStderr = null } = {}) => new Promise((resolve, reject) => {
   if (!binary) throw new Error("ffmpeg is not configured: call configureFfmpeg() first");
@@ -94,21 +100,39 @@ const ENCODERS = {
   nvidia: { codec: "h264_nvenc", args: ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"] },
   amd: { codec: "h264_amf", args: ["-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22"] },
   intel: { codec: "h264_qsv", args: ["-preset", "medium", "-global_quality", "20"] },
-  libx264: { codec: "libx264", args: ["-preset", "veryfast", "-crf", "20"] },
+  intelLowPower: { codec: "h264_qsv", args: ["-preset", "faster", "-low_power", "1", "-global_quality", "20"] },
+  libx264: { codec: "libx264", args: ["-preset", "veryfast", "-crf", "20", "-x264-params", "aq-mode=3:deblock=2,2:rc-lookahead=20"] },
+};
+
+const HEVC_ENCODERS = {
+  nvidia: { codec: "hevc_nvenc", args: ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0", "-tag:v", "hvc1"] },
+  amd: { codec: "hevc_amf", args: ["-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22", "-tag:v", "hvc1"] },
+  intel: { codec: "hevc_qsv", args: ["-preset", "medium", "-global_quality", "20", "-tag:v", "hvc1"] },
+  intelLowPower: { codec: "hevc_qsv", args: ["-preset", "faster", "-low_power", "1", "-global_quality", "20", "-tag:v", "hvc1"] },
+  libx265: { codec: "libx265", args: ["-preset", "veryfast", "-crf", "20", "-tag:v", "hvc1"] },
 };
 
 const withCrf = (args, crf) => args.map((a) => (a === "20" ? String(crf) : a));
 
-const encoderOrder = (choice, crf, preset) => {
+const normalizeCodecFamily = (c) => {
+  const s = String(c || "").toLowerCase();
+  return s === "hevc" || s === "h265" || s === "h.265" ? "hevc" : "h264";
+};
+
+const encoderOrder = (choice, crf, preset, videoCodec = "h264") => {
+  const family = normalizeCodecFamily(videoCodec);
   const custom = (codec, args) => ({ codec, args });
-  const x264 = custom("libx264", ["-preset", preset || "veryfast", "-crf", String(crf)]);
+  const sw = family === "hevc"
+    ? custom("libx265", ["-preset", preset || "veryfast", "-crf", String(crf), "-tag:v", "hvc1"])
+    : custom("libx264", ["-preset", preset || "veryfast", "-crf", String(crf), "-x264-params", "aq-mode=3:deblock=2,2:rc-lookahead=20"]);
+  const table = family === "hevc" ? HEVC_ENCODERS : ENCODERS;
   if (choice && choice !== "auto") {
-    if (choice === "libx264") return [x264];
-    const e = ENCODERS[choice];
-    return e ? [custom(e.codec, withCrf(e.args, crf))] : [x264];
+    if (choice === "libx264" || choice === "libx265") return [sw];
+    const e = table[choice];
+    return e ? [custom(e.codec, withCrf(e.args, crf))] : [sw];
   }
-  return [ENCODERS.nvidia, ENCODERS.amd, ENCODERS.intel, x264].map((e) =>
-    e.codec === "libx264" ? x264 : custom(e.codec, withCrf(e.args, crf)));
+  return [table.nvidia, table.amd, table.intel, sw].map((e) =>
+    (e.codec === "libx264" || e.codec === "libx265") ? sw : custom(e.codec, withCrf(e.args, crf)));
 };
 
 // Cached per-process 1-frame encoder probe results keyed by `${binary}\0${codec}` (and QSV vs libx264 comparison).
@@ -153,7 +177,8 @@ const PROBE_FRAME_128 = Buffer.alloc(128 * 128 * 3);
 
 const probeEncoderOnce = (enc, { bin = binary, signal = null } = {}) => {
   if (!bin) return Promise.resolve(false);
-  const key = `${bin}\0${enc.codec}`;
+  const lowPowerTag = enc.args?.includes("-low_power") ? ":lp" : "";
+  const key = `${bin}\0${enc.codec}${lowPowerTag}`;
   if (encoderProbeCache.has(key)) return encoderProbeCache.get(key);
   const p = (async () => {
     const args = [
@@ -214,20 +239,28 @@ const isQsvFasterThanX264 = (qsvEnc, x264Enc, { bin = binary, preset = "veryfast
 
 // Resolve working encoders in preference order (cached per process + binary).
 export const resolveEncoders = async ({ encoder = "auto", crf = 20, preset = "veryfast",
-                                        signal = null, logger = console } = {}) => {
-  const x264 = { codec: "libx264", args: ["-preset", preset || "veryfast", "-crf", String(crf)] };
-  if (encoder && encoder !== "auto") return encoderOrder(encoder, crf, preset);
-  const nv = { codec: ENCODERS.nvidia.codec, args: withCrf(ENCODERS.nvidia.args, crf) };
-  if (await probeEncoderOnce(nv, { signal })) return [nv, x264];
-  const amd = { codec: ENCODERS.amd.codec, args: withCrf(ENCODERS.amd.args, crf) };
-  if (await probeEncoderOnce(amd, { signal })) return [amd, x264];
-  const qsv = { codec: ENCODERS.intel.codec, args: withCrf(ENCODERS.intel.args, crf) };
-  if (await probeEncoderOnce(qsv, { signal })) {
-    const qsvWins = await isQsvFasterThanX264(qsv, x264, { preset: preset || "veryfast", signal });
-    logger.debug?.(`ffmpeg auto encoder probe: h264_qsv vs libx264 (${preset || "veryfast"}) -> ${qsvWins ? "h264_qsv" : "libx264"}`);
-    return qsvWins ? [qsv, x264] : [x264, qsv];
+                                        videoCodec = "h264", signal = null, logger = console } = {}) => {
+  const family = normalizeCodecFamily(videoCodec);
+  const table = family === "hevc" ? HEVC_ENCODERS : ENCODERS;
+  const sw = family === "hevc"
+    ? { codec: "libx265", args: ["-preset", preset || "veryfast", "-crf", String(crf), "-tag:v", "hvc1"] }
+    : { codec: "libx264", args: ["-preset", preset || "veryfast", "-crf", String(crf), "-x264-params", "aq-mode=3:deblock=2,2:rc-lookahead=20"] };
+  if (encoder && encoder !== "auto") return encoderOrder(encoder, crf, preset, family);
+  const nv = { codec: table.nvidia.codec, args: withCrf(table.nvidia.args, crf) };
+  if (await probeEncoderOnce(nv, { signal })) return [nv, sw];
+  const amd = { codec: table.amd.codec, args: withCrf(table.amd.args, crf) };
+  if (await probeEncoderOnce(amd, { signal })) return [amd, sw];
+  const qsvLp = { codec: table.intelLowPower.codec, args: withCrf(table.intelLowPower.args, crf) };
+  const qsvStd = { codec: table.intel.codec, args: withCrf(table.intel.args, crf) };
+  let qsv = null;
+  if (await probeEncoderOnce(qsvLp, { signal })) qsv = qsvLp;
+  else if (await probeEncoderOnce(qsvStd, { signal })) qsv = qsvStd;
+  if (qsv) {
+    const qsvWins = await isQsvFasterThanX264(qsv, sw, { preset: preset || "veryfast", signal });
+    logger.debug?.(`ffmpeg auto encoder probe: ${qsv.codec}${qsv === qsvLp ? "(low_power)" : ""} vs ${sw.codec} (${preset || "veryfast"}) -> ${qsvWins ? qsv.codec : sw.codec}`);
+    return qsvWins ? [qsv, sw] : [sw, qsv];
   }
-  return [x264];
+  return [sw];
 };
 
 const escapeDrawText = (s) => String(s).replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'")
@@ -274,17 +307,30 @@ export const encodeVideo = async ({ frames, audio = null, output, fps, width, he
   throw new Error(`video encoding failed: ${errors.join(" || ")}`);
 };
 
-// Streaming JPEG -> MP4 encoder via image2pipe (zero frame JPEG disk writes).
-export const openVideoPipe = async ({ output, fps, width, config, signal = null, logger = console }) => {
+// Streaming JPEG (image2pipe) or BT.709 planar YUV420p (rawvideo) -> MP4 encoder (zero frame disk writes).
+export const openVideoPipe = async ({
+  output, fps, width, height = 600, format = "mjpeg", config, signal = null, logger = console,
+}) => {
   if (!binary) throw new Error("ffmpeg is not configured: call configureFfmpeg() first");
   const candidates = await resolveEncoders({
-    encoder: config.encoder, crf: config.crf, preset: config.preset, signal, logger,
+    encoder: config.encoder, crf: config.crf, preset: config.preset, videoCodec: config.codec, signal, logger,
   });
   const enc = candidates[0];
-  const tail = buildEncodeTail({ width, config, audio: null });
+  const isRawYuv = format === "yuv420p" || format === "rawvideo";
+  const tail = isRawYuv && !config?.watermark
+    ? [...BT709_FLAGS, "-color_range", "tv", "-movflags", "+faststart", "-shortest"]
+    : buildEncodeTail({ width, config, audio: null });
+  const inputArgs = isRawYuv
+    ? [
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", `${width}x${height}`,
+        ...BT709_FLAGS, "-color_range", "tv", "-r", String(fps), "-i", "-",
+      ]
+    : [
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", String(fps), "-i", "-",
+      ];
   const args = [
     "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-    "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", String(fps), "-i", "-",
+    ...inputArgs,
     "-c:v", enc.codec, ...enc.args, ...tail, output,
   ];
   const child = spawn(binary, args, { stdio: ["pipe", "ignore", "pipe"], windowsHide: true });
@@ -353,22 +399,52 @@ export const openVideoPipe = async ({ output, fps, width, config, signal = null,
   };
 };
 
+export const buildBt709BsfArgs = (videoCodec = "h264") => {
+  const c = normalizeCodecFamily(videoCodec);
+  return c === "hevc"
+    ? ["-bsf:v", "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"]
+    : ["-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"];
+};
+
 // Fast stream-copy mux of video-only MP4 + WAV audio into final faststart MP4.
-export const muxVideoAudio = async ({ video, audio, output, audioBitrate = "192k", signal = null }) => {
-  await runFfmpeg([
-    "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-    "-i", video, "-i", audio,
-    "-c:v", "copy", "-c:a", "aac", "-b:a", audioBitrate || "192k",
-    "-movflags", "+faststart", "-shortest", output,
-  ], { signal });
+export const muxVideoAudio = async ({ video, audio, output, audioBitrate = "192k",
+                                      videoCodec = "h264", injectBt709Vui = true, signal = null }) => {
+  const bsfArgs = injectBt709Vui ? buildBt709BsfArgs(videoCodec) : [];
+  try {
+    await runFfmpeg([
+      "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+      "-i", video, "-i", audio,
+      "-c:v", "copy", ...bsfArgs,
+      ...BT709_FLAGS,
+      "-c:a", "aac", "-b:a", audioBitrate || "192k",
+      "-movflags", "+faststart", "-shortest", output,
+    ], { signal });
+  } catch (err) {
+    if (!bsfArgs.length || signal?.aborted) throw err;
+    await runFfmpeg([
+      "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+      "-i", video, "-i", audio,
+      "-c:v", "copy", "-c:a", "aac", "-b:a", audioBitrate || "192k",
+      "-movflags", "+faststart", "-shortest", output,
+    ], { signal });
+  }
   return { output };
 };
 
-export const remuxFaststart = async ({ input, output, signal = null }) => {
-  await runFfmpeg([
-    "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-    "-i", input, "-c", "copy", "-movflags", "+faststart", output,
-  ], { signal });
+export const remuxFaststart = async ({ input, output, videoCodec = "h264", injectBt709Vui = true, signal = null }) => {
+  const bsfArgs = injectBt709Vui ? buildBt709BsfArgs(videoCodec) : [];
+  try {
+    await runFfmpeg([
+      "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+      "-i", input, "-c", "copy", ...bsfArgs, ...BT709_FLAGS, "-movflags", "+faststart", output,
+    ], { signal });
+  } catch (err) {
+    if (!bsfArgs.length || signal?.aborted) throw err;
+    await runFfmpeg([
+      "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+      "-i", input, "-c", "copy", "-movflags", "+faststart", output,
+    ], { signal });
+  }
   return { output };
 };
 

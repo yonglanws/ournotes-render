@@ -6,8 +6,16 @@ import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { BrowserPool } from "../../scripts/lib/story-author/chrome.js";
 import { mixAudio } from "./audioMix.js";
-import { decodePcm, muxVideoAudio, openVideoPipe, remuxFaststart } from "./ffmpeg.js";
+import { decodePcm, getConfiguredFfmpeg, muxVideoAudio, openVideoPipe, remuxFaststart } from "./ffmpeg.js";
+import { GpuYuv420Converter } from "./gpuYuv420.js";
 import { createPageServer, CUBISM_CORE_URL } from "./pageServer.js";
+import {
+  isRustExporterAvailable,
+  normalizeVideoCodec,
+  runRustRemux,
+  RustFramesPipeSession,
+} from "../export/rustExporter.js";
+import { fileExistsNonEmptyAsync, writeAtomicAsync } from "../story/fsAsync.js";
 
 const gunzip = promisify(zlib.gunzip);
 const brotliDecompress = promisify(zlib.brotliDecompress);
@@ -44,7 +52,7 @@ const resolveCueFileOnHost = async ({ sourcePath, soundId, ext, files, siteDir, 
   const entry = manifest?.files?.[sourcePath];
   if (entry?.asset && siteDir) {
     const assetFile = path.join(siteDir, ...entry.asset.split("/"));
-    if (fs.existsSync(assetFile)) {
+    if (await fileExistsNonEmptyAsync(assetFile)) {
       if (!assetFile.endsWith(".gz") && !assetFile.endsWith(".br")) return assetFile;
       await fs.promises.writeFile(dest, await decodeSiteBlob(assetFile));
       return dest;
@@ -69,7 +77,7 @@ const resolveCueFileOnHost = async ({ sourcePath, soundId, ext, files, siteDir, 
       }
       if (siteDir) {
         const assetFile = path.join(siteDir, ...prodEntry.asset.split("/"));
-        if (fs.existsSync(assetFile)) {
+        if (await fileExistsNonEmptyAsync(assetFile)) {
           if (!assetFile.endsWith(".gz") && !assetFile.endsWith(".br")) return assetFile;
           await fs.promises.writeFile(dest, await decodeSiteBlob(assetFile));
           return dest;
@@ -79,7 +87,7 @@ const resolveCueFileOnHost = async ({ sourcePath, soundId, ext, files, siteDir, 
   }
   if (siteDir) {
     const direct = path.join(siteDir, ...sourcePath.split("/"));
-    if (fs.existsSync(direct)) return direct;
+    if (await fileExistsNonEmptyAsync(direct)) return direct;
   }
   return null;
 };
@@ -159,33 +167,149 @@ const createDecodePool = ({ sampleRate, signal, logger, concurrency = 4 }) => {
   };
 };
 
-const createPipeSession = ({ pipeVideoFile, fps, width, config, signal, logger }) => {
+const badRequestError = (msg) => Object.assign(new Error(msg), { statusCode: 400 });
+
+export const createPipeSession = ({
+  pipeVideoFile, fps, width, height = 600, config, signal, logger = console, openPipe = null,
+}) => {
   const pending = new Map();
   let nextFrame = 0;
   let pipe = null;
+  let pipeFormat = null;
   let initPromise = null;
   let writeChain = Promise.resolve();
+  const resolvedW = width || config?.width || 1300;
+  const resolvedH = height || config?.height || 600;
+  const rawFrameBytes = resolvedW > 0 && resolvedH > 0 && resolvedW % 2 === 0 && resolvedH % 2 === 0
+    ? (resolvedW * resolvedH * 3) / 2
+    : 0;
+  let lastRawFrame = null;
+  let lastMjpegFrame = null;
 
-  const ensurePipe = () => {
+  const ensurePipe = (requestedFormat = "mjpeg") => {
+    if (pipeFormat && pipeFormat !== requestedFormat) {
+      return Promise.reject(badRequestError(`cannot mix pipe format ${requestedFormat} with active ${pipeFormat}`));
+    }
     if (!initPromise) {
-      initPromise = openVideoPipe({
-        output: pipeVideoFile, fps, width, config, signal, logger,
-      }).then((p) => { pipe = p; return p; });
+      pipeFormat = requestedFormat;
+      initPromise = (async () => {
+        if (typeof openPipe === "function") {
+          return openPipe({
+            output: pipeVideoFile, fps, width: resolvedW, height: resolvedH,
+            format: requestedFormat, config, signal, logger,
+          });
+        }
+        if (isRustExporterAvailable(config?.useRustExporter !== false) && !config?.watermark) {
+          try {
+            const rs = RustFramesPipeSession.create({
+              ffmpegPath: getConfiguredFfmpeg() || undefined,
+              outputPath: pipeVideoFile,
+              width: resolvedW,
+              height: resolvedH,
+              fps,
+              inputFormat: requestedFormat,
+              codec: normalizeVideoCodec(config?.codec),
+              encoder: config?.encoder || "auto",
+              crf: config?.crf ?? 20,
+              preset: config?.preset || "veryfast",
+              faststart: false,
+              lowPower: true,
+              dedup: true,
+            });
+            const onAbort = () => { void rs.abort(signal?.reason); };
+            signal?.addEventListener?.("abort", onAbort, { once: true });
+            return {
+              encoder: `rust:${config?.encoder || "auto"}`,
+              writeFrame: (buf) => rs.write(buf, undefined, { dedup: true }),
+              repeatLastFrame: (count) => rs.repeatLastFrame(count),
+              async finish() {
+                signal?.removeEventListener?.("abort", onAbort);
+                return rs.finish();
+              },
+              abort() {
+                signal?.removeEventListener?.("abort", onAbort);
+                void rs.abort();
+              },
+            };
+          } catch (err) {
+            logger.warn?.(`rust frame pipe unavailable (${err.message}), falling back to ffmpeg pipe`);
+          }
+        }
+        return openVideoPipe({
+          output: pipeVideoFile, fps, width: resolvedW, height: resolvedH,
+          format: requestedFormat, config, signal, logger,
+        });
+      })().then((p) => { pipe = p; return p; });
     }
     return initPromise;
+  };
+
+  const rememberLastRawFrame = (buf) => {
+    if (rawFrameBytes > 0 && buf.length >= rawFrameBytes && buf.length % rawFrameBytes === 0) {
+      if (!lastRawFrame || lastRawFrame.length !== rawFrameBytes) {
+        lastRawFrame = Buffer.allocUnsafe(rawFrameBytes);
+      }
+      buf.copy(lastRawFrame, 0, buf.length - rawFrameBytes);
+    }
   };
 
   return {
     onFrame(n, buf) {
       pending.set(n, buf);
       const op = writeChain.then(async () => {
-        const p = await ensurePipe();
+        const p = await ensurePipe("mjpeg");
         while (pending.has(nextFrame)) {
           const frameBuf = pending.get(nextFrame);
           pending.delete(nextFrame);
           nextFrame++;
+          lastMjpegFrame = frameBuf;
           await p.writeFrame(frameBuf);
         }
+      });
+      writeChain = op.catch(() => {});
+      return op;
+    },
+    onRawFrame(buf) {
+      const op = writeChain.then(async () => {
+        const p = await ensurePipe("yuv420p");
+        await p.writeFrame(buf);
+        rememberLastRawFrame(buf);
+      });
+      writeChain = op.catch(() => {});
+      return op;
+    },
+    onRepeatFrame(count = 1) {
+      if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 3600) {
+        return Promise.reject(badRequestError("Invalid count in frame-repeat"));
+      }
+      if (count === 0) return Promise.resolve({ repeated: 0 });
+      const op = writeChain.then(async () => {
+        if (!pipe && initPromise) pipe = await initPromise;
+        if (!pipe) throw badRequestError("Cannot repeat frame before any frame was written");
+        if (pipeFormat === "yuv420p") {
+          if (!lastRawFrame || lastRawFrame.length === 0) {
+            throw badRequestError("Cannot repeat frame before any frame was written");
+          }
+          if (typeof pipe.repeatLastFrame === "function") {
+            await pipe.repeatLastFrame(count);
+          } else {
+            for (let i = 0; i < count; i++) {
+              await pipe.writeFrame(lastRawFrame);
+            }
+          }
+          return { repeated: count };
+        }
+        if (!lastMjpegFrame || lastMjpegFrame.length === 0) {
+          throw badRequestError("Cannot repeat frame before any frame was written");
+        }
+        if (typeof pipe.repeatLastFrame === "function") {
+          await pipe.repeatLastFrame(count);
+          return { repeated: count };
+        }
+        for (let i = 0; i < count; i++) {
+          await pipe.writeFrame(lastMjpegFrame);
+        }
+        return { repeated: count };
       });
       writeChain = op.catch(() => {});
       return op;
@@ -195,9 +319,13 @@ const createPipeSession = ({ pipeVideoFile, fps, width, config, signal, logger }
       if (pending.size) throw new Error(`missing frame ${nextFrame} in pipe stream`);
       if (!pipe && initPromise) pipe = await initPromise;
       if (!pipe) throw new Error("no frames were streamed to ffmpeg");
+      lastRawFrame = null;
+      lastMjpegFrame = null;
       return pipe.finish();
     },
     abort() {
+      lastRawFrame = null;
+      lastMjpegFrame = null;
       if (pipe) pipe.abort();
       else if (initPromise) initPromise.then((p) => p.abort()).catch(() => {});
     },
@@ -238,13 +366,14 @@ export class Renderer {
 
   _serverKey({ siteDir, core, motionsync }) {
     const resolvedCore = core === undefined ? CUBISM_CORE_URL : core;
-    return `${siteDir || ""}|${resolvedCore}|${motionsync || ""}|${this.config.paths.output}`;
+    return `${siteDir || ""}|${resolvedCore}|${motionsync || ""}|${this.config.paths.output}|${this.config.video.useRustExporter !== false}`;
   }
 
   _warmKey({ siteDir, core, motionsync, siteEngine }) {
     const cfg = this.config;
     const outFps = 30 % cfg.video.fps === 0 ? cfg.video.fps : 30;
-    return `${this._serverKey({ siteDir, core, motionsync })}|${!!siteEngine}|${!!cfg.render.gpu}|${cfg.video.width}x${cfg.video.height}@${outFps}|${cfg.video.captureMode || "auto"}`;
+    const codec = normalizeVideoCodec(cfg.video.codec || "h264");
+    return `${this._serverKey({ siteDir, core, motionsync })}|${!!siteEngine}|${!!cfg.render.gpu}|${cfg.video.width}x${cfg.video.height}@${outFps}|${cfg.video.captureMode || "auto"}|${codec}`;
   }
 
   async _acquirePageServer({ siteDir, core, motionsync }) {
@@ -255,7 +384,9 @@ export class Renderer {
         const lock = (async () => {
           const pageServer = await createPageServer({
             site: siteDir, core, motionsync,
-            outputDir: this.config.paths.output, logger: this.logger,
+            outputDir: this.config.paths.output,
+            useRustExporter: this.config.video.useRustExporter !== false,
+            logger: this.logger,
           });
           const created = { key, pageServer, active: 0 };
           this._pageServers.set(key, created);
@@ -356,6 +487,7 @@ export class Renderer {
         height: cfg.video.height,
         fps: outFps,
         captureMode: cfg.video.captureMode || "auto",
+        videoCodec: normalizeVideoCodec(cfg.video.codec || "h264"),
       });
       state.warmRec = warmRec;
       let browser = null;
@@ -442,6 +574,7 @@ export class Renderer {
       }
 
       const outFps = 30 % cfg.video.fps === 0 ? cfg.video.fps : 30;
+      const tempJobDir = path.join(pageServer.jobsDir, jobId);
       const jobConfig = {
         jobId,
         manifest: `/job/${encodeURIComponent(jobId)}/site/${cleanManifestPath}`,
@@ -451,6 +584,10 @@ export class Renderer {
         fps: cfg.video.fps,
         jpegQuality: cfg.video.jpegQuality,
         captureMode: cfg.video.captureMode || "auto",
+        videoCodec: normalizeVideoCodec(cfg.video.codec || "h264"),
+        encoder: cfg.video.encoder || "auto",
+        crf: cfg.video.crf ?? 20,
+        preset: cfg.video.preset || "veryfast",
         watermark: cfg.video.watermark || "",
         gpu: !!cfg.render.gpu,
         maxDurationSec: cfg.video.maxDurationSec,
@@ -458,12 +595,16 @@ export class Renderer {
         siteEngine: !!story.siteEngine,
         settleFrames: cfg.render.settleFrames || 0,
         hostCueResolve: true,
+        rawHttpPipe: !cfg.video.watermark && GpuYuv420Converter.isSupportedDimensions(cfg.video.width, cfg.video.height),
+        useRustExporter: cfg.video.useRustExporter !== false,
+        mp4File: path.join(tempJobDir, "video.mp4"),
+        pipeVideoFile: path.join(tempJobDir, "pipe.mp4"),
       };
-      const tempJobDir = path.join(pageServer.jobsDir, jobId);
       pipeSession = createPipeSession({
         pipeVideoFile: path.join(tempJobDir, "pipe.mp4"),
         fps: outFps,
         width: cfg.video.width,
+        height: cfg.video.height,
         config: cfg.video,
         signal,
         logger: this.logger,
@@ -480,6 +621,8 @@ export class Renderer {
         site: siteDir,
         keepFrames: !!process.env.OURNOTES_KEEP_FRAMES,
         onFrame: (n, buf) => pipeSession.onFrame(n, buf),
+        onRawFrame: (buf, count) => pipeSession.onRawFrame(buf, count),
+        onRepeatFrame: (count) => pipeSession.onRepeatFrame(count),
         onPrepareCues: async (cuesList) => {
           const missing = [];
           await mapLimit(cuesList, 8, async (c) => {
@@ -588,21 +731,58 @@ export class Renderer {
       const [audio, pipeResult] = await Promise.all([
         mixAudio({
           report, cuesDir: job.cuesDir, predecoded: decodePool.predecoded,
-          sampleRate: cfg.video.audioSampleRate, signal, logger: this.logger,
+          sampleRate: cfg.video.audioSampleRate,
+          bgmEnabled: cfg.bgm?.enabled !== false,
+          bgmVolume: cfg.bgm?.volume ?? 0.7,
+          useRustExporter: cfg.video.useRustExporter !== false,
+          signal, logger: this.logger,
         }),
-        report.captureMode === "webcodecs" ? Promise.resolve(null) : pipeSession.finish(),
+        (report.captureMode === "webcodecs" || report.captureMode === "rust-ws-pipe")
+          ? Promise.resolve(null)
+          : pipeSession.finish(),
       ]);
       void pipeResult;
       onProgress("encoding", 0.8, "编码 MP4");
       const output = path.join(cfg.paths.output, `${jobId}.mp4`);
       const rawVideoFile = report.captureMode === "webcodecs" ? job.mp4File : path.join(job.dir, "pipe.mp4");
-      if (audio) {
-        await muxVideoAudio({
-          video: rawVideoFile, audio: audio.file, output,
-          audioBitrate: cfg.video.audioBitrate, signal,
-        });
-      } else if (report.captureMode === "webcodecs") {
-        await remuxFaststart({ input: rawVideoFile, output, signal });
+      const codecFamily = normalizeVideoCodec(report.videoCodec || cfg.video.codec || "h264");
+      if (audio || report.captureMode === "webcodecs") {
+        let remuxed = false;
+        if (isRustExporterAvailable(cfg.video.useRustExporter !== false)) {
+          try {
+            await runRustRemux({
+              videoPath: rawVideoFile,
+              audioPath: audio?.file || null,
+              outputPath: output,
+              codec: codecFamily,
+              inputCodec: codecFamily,
+              encoder: cfg.video.encoder || "auto",
+              width: report.width || cfg.video.width || 1300,
+              height: report.height || cfg.video.height || 600,
+              crf: cfg.video.crf ?? 20,
+              preset: cfg.video.preset || "veryfast",
+              audioBitrate: cfg.video.audioBitrate || "192k",
+              fps: report.fps || cfg.video.fps || 30,
+              frameCount: report.frames,
+              injectBt709Vui: true,
+              requiresColorConversion: false,
+            });
+            remuxed = true;
+          } catch (err) {
+            if (signal?.aborted) throw signal.reason || err;
+            this.logger.warn?.(`rust remux failed (${err.message}), falling back to ffmpeg mux`);
+          }
+        }
+        if (!remuxed) {
+          if (audio) {
+            await muxVideoAudio({
+              video: rawVideoFile, audio: audio.file, output,
+              audioBitrate: cfg.video.audioBitrate, videoCodec: codecFamily, signal,
+            });
+          } else {
+            await remuxFaststart({ input: rawVideoFile, output, videoCodec: codecFamily, signal });
+          }
+        }
       } else {
         await moveFile(rawVideoFile, output);
       }
@@ -610,7 +790,7 @@ export class Renderer {
       // The command timeline the page recorded at execution. The frame audit cuts against these timestamps, so the
       // sidecar lives next to the MP4 and the report never has to guess a command's start from episode durations.
       const timeline = path.join(cfg.paths.output, `${jobId}.timeline.json`);
-      fs.writeFileSync(timeline, `${JSON.stringify({
+      await writeAtomicAsync(timeline, `${JSON.stringify({
         version: 1, videoStart: report.videoStart ?? 0, commands: report.timeline || [],
       }, null, 2)}\n`);
       onProgress("done", 1, "完成");
@@ -646,7 +826,7 @@ export class Renderer {
     const fps = Math.min(cfg.video.fps, 30);
     const pipeVideoFile = path.join(pageServer.jobsDir, jobId, "pipe.mp4");
     const pipeSession = createPipeSession({
-      pipeVideoFile, fps, width, config: cfg.video, signal, logger: this.logger,
+      pipeVideoFile, fps, width, height, config: cfg.video, signal, logger: this.logger,
     });
     const job = pageServer.createJob({
       jobId, kind: "smoke", width, height, fps, frames,

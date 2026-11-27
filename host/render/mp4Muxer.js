@@ -52,24 +52,26 @@ const readColorSpace = (cs) => {
 };
 
 export class StreamingMp4Muxer {
-  constructor({ width, height, fps = 30 }) {
+  constructor({ width, height, fps = 30, codec = "avc" }) {
     this.width = Math.max(1, Math.round(width));
     this.height = Math.max(1, Math.round(height));
     this.fps = Math.max(1, Math.round(fps));
+    this.codec = codec === "hevc" || codec === "h265" ? "hevc" : "avc";
     this.timescale = this.fps * 1000;
     this.frameDuration = 1000;
     this.avcC = null;
+    this.hvcC = null;
     this.colorSpace = null;
     this.samples = [];
     this.mdatDataBytes = 0;
 
+    const compatBrands = this.codec === "hevc"
+      ? [...fourcc("isom"), ...fourcc("iso2"), ...fourcc("hvc1"), ...fourcc("hev1"), ...fourcc("mp41")]
+      : [...fourcc("isom"), ...fourcc("iso2"), ...fourcc("avc1"), ...fourcc("mp41")];
     const ftyp = box("ftyp", [
       ...fourcc("isom"),
       ...u32be(0x200),
-      ...fourcc("isom"),
-      ...fourcc("iso2"),
-      ...fourcc("avc1"),
-      ...fourcc("mp41"),
+      ...compatBrands,
     ]);
     // 64-bit extended-size mdat header: size=1, type='mdat', 8-byte largesize placeholder.
     const mdatHeader = new Uint8Array(16);
@@ -88,11 +90,13 @@ export class StreamingMp4Muxer {
 
   addSample({ data, isKey = false, decoderConfig = null }) {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    if (decoderConfig?.description && !this.avcC) {
+    if (decoderConfig?.description) {
       const desc = decoderConfig.description;
-      this.avcC = desc instanceof Uint8Array
+      const copy = () => (desc instanceof Uint8Array
         ? new Uint8Array(desc)
-        : new Uint8Array(ArrayBuffer.isView(desc) ? desc.buffer.slice(desc.byteOffset, desc.byteOffset + desc.byteLength) : desc);
+        : new Uint8Array(ArrayBuffer.isView(desc) ? desc.buffer.slice(desc.byteOffset, desc.byteOffset + desc.byteLength) : desc));
+      if (this.codec === "hevc" && !this.hvcC) this.hvcC = copy();
+      else if (this.codec !== "hevc" && !this.avcC) this.avcC = copy();
     }
     if (decoderConfig?.colorSpace) {
       const next = readColorSpace(decoderConfig.colorSpace);
@@ -112,8 +116,15 @@ export class StreamingMp4Muxer {
   }
 
   finish() {
-    if (!this.avcC || !this.avcC.length) {
-      throw new Error("StreamingMp4Muxer: missing AVCDecoderConfigurationRecord (avcC)");
+    const codecDesc = this.codec === "hevc" ? this.hvcC : this.avcC;
+    const descName = this.codec === "hevc" ? "hvcC" : "avcC";
+    const entryName = this.codec === "hevc" ? "hvc1" : "avc1";
+    if (!codecDesc || !codecDesc.length) {
+      throw new Error(
+        this.codec === "hevc"
+          ? "StreamingMp4Muxer: missing HEVCDecoderConfigurationRecord (hvcC)"
+          : "StreamingMp4Muxer: missing AVCDecoderConfigurationRecord (avcC)"
+      );
     }
     const count = this.samples.length;
     const movieTimescale = 90000;
@@ -184,20 +195,20 @@ export class StreamingMp4Muxer {
       ...u16be(matrix),
       fullRange,
     ]);
-    const avcC = box("avcC", this.avcC);
+    const codecConfigBox = box(descName, codecDesc);
 
-    const avc1Header = new Uint8Array(78);
-    const avc1Dv = new DataView(avc1Header.buffer);
-    avc1Dv.setUint16(6, 1, false);              // data_reference_index
-    avc1Dv.setUint16(24, this.width, false);
-    avc1Dv.setUint16(26, this.height, false);
-    avc1Dv.setUint32(28, 0x00480000, false);    // 72 dpi
-    avc1Dv.setUint32(32, 0x00480000, false);
-    avc1Dv.setUint16(40, 1, false);             // frame_count
-    avc1Dv.setUint16(74, 24, false);            // depth
-    avc1Dv.setInt16(76, -1, false);             // pre_defined
-    const avc1 = box("avc1", avc1Header, avcC, colr);
-    const stsd = fullBox("stsd", 0, 0, u32be(1), avc1);
+    const sampleEntryHeader = new Uint8Array(78);
+    const entryDv = new DataView(sampleEntryHeader.buffer);
+    entryDv.setUint16(6, 1, false);              // data_reference_index
+    entryDv.setUint16(24, this.width, false);
+    entryDv.setUint16(26, this.height, false);
+    entryDv.setUint32(28, 0x00480000, false);    // 72 dpi
+    entryDv.setUint32(32, 0x00480000, false);
+    entryDv.setUint16(40, 1, false);             // frame_count
+    entryDv.setUint16(74, 24, false);            // depth
+    entryDv.setInt16(76, -1, false);             // pre_defined
+    const sampleEntry = box(entryName, sampleEntryHeader, codecConfigBox, colr);
+    const stsd = fullBox("stsd", 0, 0, u32be(1), sampleEntry);
 
     const stts = fullBox("stts", 0, 0, u32be(count ? 1 : 0), ...(count ? [u32be(count), u32be(this.frameDuration)] : []));
     const stsc = fullBox("stsc", 0, 0, u32be(count ? 1 : 0), ...(count ? [u32be(1), u32be(1), u32be(1)] : []));

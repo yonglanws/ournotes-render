@@ -1,0 +1,13 @@
+[package]
+name = "ournotes-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local high-throughput binary WebSocket bridge server for zero-overhead video/file streaming"
+
+[dependencies]
+ournotes-encode = { path = "../ournotes-encode" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.24"

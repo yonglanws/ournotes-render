@@ -1,0 +1,12 @@
+[package]
+name = "ournotes-encode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hardware/software FFmpeg video encoder, BT.709 rayon RGBA->YUV420p converter, and ffconcat segment joiner"
+
+[dependencies]
+ournotes-core = { path = "../ournotes-core" }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }

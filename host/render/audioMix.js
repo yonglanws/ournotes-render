@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { decodePcm, writeWav } from "./ffmpeg.js";
+import { isRustExporterAvailable, mixRecordingEventsRust } from "../export/rustExporter.js";
 
 const rateOf = (event) => (Number.isFinite(event.speed) && event.speed > 0 ? event.speed : 1);
 
@@ -14,7 +15,12 @@ const categoryNameOf = (event) => {
   return event.category === 0 ? "Bgm" : event.category === 1 ? "Se" : "Voice";
 };
 
-const busGain = (event) => (categoryNameOf(event) === "Bgm" ? 0.7 : 1); // the game's default BGM bus is 0.7
+const busGain = (event, { bgmEnabled = true, bgmVolume = 0.7 } = {}) => {
+  if (categoryNameOf(event) !== "Bgm") return 1;
+  if (bgmEnabled === false) return 0;
+  const vol = Number(bgmVolume);
+  return Number.isFinite(vol) ? Math.max(0, Math.min(1, vol)) : 0.7;
+}; // the game's default BGM bus is 0.7
 
 const stopEndAt = (e) => e.t + (e.fadeOut ? Math.max(0, Number(e.dur) || 0) : 0) - Math.max(0, Number(e.offsetSeconds) || 0);
 
@@ -58,13 +64,59 @@ const mapLimit = async (items, limit, fn, signal) => {
   }));
 };
 
-export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate = 48000, signal = null,
-                                 logger = console }) => {
+export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate = 48000,
+                                 bgmEnabled = true, bgmVolume = 0.7,
+                                 useRustExporter = true, signal = null, logger = console }) => {
   const events = report.events || [];
   const plays = events.filter((e) => e.type === "play");
   if (!plays.length) return null;
+  if (signal?.aborted) throw signal.reason || new Error("aborted");
+
+  const resolvedBgmEnabled = bgmEnabled !== false;
+  const resolvedBgmVolume = Number.isFinite(Number(bgmVolume))
+    ? Math.max(0, Math.min(1, Number(bgmVolume)))
+    : 0.7;
+
   const fps = report.fps || 30;
   const duration = Math.max(0.1, (report.frames || 1) / fps);
+  const outWavFile = path.join(cuesDir, "..", "audio.wav");
+
+  if (useRustExporter !== false && isRustExporterAvailable()) {
+    const canUseRust = plays.every((p) => {
+      const cue = report.cues?.[String(p.soundId)];
+      if (!cue) return false;
+      if (cue.hostFile && fs.existsSync(cue.hostFile)) return true;
+      if (cue.file && fs.existsSync(path.join(cuesDir, cue.file))) return true;
+      return false;
+    });
+    if (canUseRust) {
+      try {
+        const res = await mixRecordingEventsRust({
+          report,
+          cuesDir,
+          sampleRate,
+          bgmEnabled: resolvedBgmEnabled,
+          bgmVolume: resolvedBgmVolume,
+          outWavPath: outWavFile,
+        });
+        if (signal?.aborted) throw signal.reason || new Error("aborted");
+        if (!res || !res.mixedCount) return null;
+        return {
+          file: res.wavPath || outWavFile,
+          sampleRate: res.sampleRate || sampleRate,
+          channels: 2,
+          samples: Math.round((res.duration || duration) * (res.sampleRate || sampleRate)),
+          duration: res.duration || duration,
+          mixed: res.mixedCount,
+          backend: res.backend,
+        };
+      } catch (e) {
+        if (signal?.aborted) throw signal.reason || e;
+        logger.warn?.(`audio: rust mixer failed (${e.message}), falling back to JS mixer`);
+      }
+    }
+  }
+
   const total = Math.ceil(duration * sampleRate);
   const out = new Float32Array(total * 2);
   const decoded = new Map();
@@ -129,7 +181,11 @@ export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate 
     const startFrame = Math.round(playT * sampleRate);
     if (startFrame >= total) continue;
     const rawVol = play.volume === undefined || play.volume === null || play.volume === "" ? 1 : Number(play.volume);
-    const gain = (Number.isFinite(rawVol) ? Math.max(0, rawVol) : 1) * busGain(play);
+    const gain = (Number.isFinite(rawVol) ? Math.max(0, rawVol) : 1) * busGain(play, {
+      bgmEnabled: resolvedBgmEnabled,
+      bgmVolume: resolvedBgmVolume,
+    });
+    if (gain <= 0) continue;
     const fadeIn = play.isAutoCrossFade || play.forceFadeIn ? Math.max(0, Number(play.crossFade) || 0) : 0;
     const stopOffset = stop ? Math.max(0, Number(stop.offsetSeconds) || 0) : 0;
     const fadeOut = stop && stop.fadeOut ? Math.max(0, Number(stop.dur) || 0) : 0;

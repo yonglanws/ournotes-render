@@ -28,9 +28,13 @@ import {
   readSceneStages,
   readShadersMap,
   textureEntries,
-  writeAsset,
-  writeAtomic,
+  writeAssetAsync,
 } from "../tools/site-story.mjs";
+import {
+  ensureDirCached,
+  fileExistsNonEmptyAsync,
+  writeAtomicAsync,
+} from "./fsAsync.js";
 
 export const DEFAULT_CLOUD_SEED_ADV_ID = "10610";
 export const CLOUD_MOTIONSYNC_URL = `${OFFICIAL_BUNDLE_BASE_URL}/vendor/cubism-motionsync-core-5.0.4/live2dcubismmotionsynccore.min.js`;
@@ -64,28 +68,28 @@ const withSiteIndexLock = (site, fn) => {
   return run;
 };
 
-const writeSafeRelFile = (dir, rel, bytes) => {
+const writeSafeRelFileAsync = async (dir, rel, bytes, { ignoreIfExists = false } = {}) => {
   if (!isSafeRelPath(rel)) throw new Error(`unsafe relative path: ${rel}`);
   const dest = path.join(dir, ...rel.split("/"));
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  writeAtomic(dest, bytes);
+  await writeAtomicAsync(dest, bytes, { ignoreIfExists });
   return dest;
 };
 
 const ensureRemoteBlob = async (dir, baseUrl, relAsset, fetchOpts, fallbackBaseUrl = "") => {
   if (!relAsset || !isSafeRelPath(relAsset)) return false;
   const dest = path.join(dir, ...relAsset.split("/"));
-  if (fs.existsSync(dest)) return true;
+  if (await fileExistsNonEmptyAsync(dest)) return true;
   return withAssetLock(`blob:${path.resolve(dest)}`, async () => {
-    if (fs.existsSync(dest)) return true;
+    if (await fileExistsNonEmptyAsync(dest)) return true;
+    const isImmutableBlob = relAsset.startsWith("assets/");
     try {
       const raw = await fetchRemoteBytes(`${cleanBaseUrl(baseUrl)}/${relAsset}`, fetchOpts);
-      writeSafeRelFile(dir, relAsset, raw);
+      await writeSafeRelFileAsync(dir, relAsset, raw, { ignoreIfExists: isImmutableBlob });
       return true;
     } catch (err) {
       if (fallbackBaseUrl && fallbackBaseUrl !== baseUrl) {
         const raw = await fetchRemoteBytes(`${cleanBaseUrl(fallbackBaseUrl)}/${relAsset}`, fetchOpts);
-        writeSafeRelFile(dir, relAsset, raw);
+        await writeSafeRelFileAsync(dir, relAsset, raw, { ignoreIfExists: isImmutableBlob });
         return true;
       }
       throw err;
@@ -103,25 +107,42 @@ const manifestVoiceFilter = (files = {}) => Object.fromEntries(
   Object.entries(files).filter(([k]) => !/^audio\/adv_voice_/i.test(k)),
 );
 
-const isRuntimeSeedComplete = (dir, seedRel, lang) => {
+const isRuntimeSeedCompleteAsync = async (dir, seedRel, lang) => {
   const manifestFile = path.join(dir, ...seedRel.split("/"));
-  if (!fs.existsSync(path.join(dir, "stories.json")) || !fs.existsSync(path.join(dir, "models.json"))) return false;
-  if (!fs.existsSync(manifestFile)) return false;
+  const [hasStories, hasModels, hasManifest] = await Promise.all([
+    fileExistsNonEmptyAsync(path.join(dir, "stories.json")),
+    fileExistsNonEmptyAsync(path.join(dir, "models.json")),
+    fileExistsNonEmptyAsync(manifestFile),
+  ]);
+  if (!hasStories || !hasModels || !hasManifest) return false;
   try {
-    const doc = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
+    const doc = JSON.parse(await fs.promises.readFile(manifestFile, "utf8"));
     const refs = [
       ...Object.values(doc.files || {}),
       ...Object.values(doc.languages?.[lang]?.files || {}),
     ];
-    for (const ref of refs) {
-      for (const rel of collectEntryAssetRels(ref)) {
-        if (!fs.existsSync(path.join(dir, ...rel.split("/")))) return false;
-      }
+    const rels = [...new Set(refs.flatMap(collectEntryAssetRels))];
+    for (const rel of rels) {
+      if (!(await fileExistsNonEmptyAsync(path.join(dir, ...rel.split("/"))))) return false;
     }
     return true;
   } catch {
     return false;
   }
+};
+
+const mapLimit = async (items, limit, fn) => {
+  if (!items.length) return [];
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 };
 
 // Initializes a lightweight cloud runtime base under `dir` (default: `<cache>/cloud-site`) when no local site is
@@ -141,10 +162,12 @@ export const ensureCloudRuntimeBase = async ({
 } = {}) => {
   if (!dir) throw new Error("ensureCloudRuntimeBase: dir is required");
   const rootDir = path.resolve(dir);
-  fs.mkdirSync(path.join(rootDir, "stories"), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, "models"), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, "assets"), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, "vendor"), { recursive: true });
+  await Promise.all([
+    ensureDirCached(path.join(rootDir, "stories")),
+    ensureDirCached(path.join(rootDir, "models")),
+    ensureDirCached(path.join(rootDir, "assets")),
+    ensureDirCached(path.join(rootDir, "vendor")),
+  ]);
 
   const cleanStorage = cleanBaseUrl(baseUrl);
   const fetchOpts = { timeoutMs, allowPrivateUrl, proxyUrl };
@@ -159,14 +182,17 @@ export const ensureCloudRuntimeBase = async ({
 
   const downloaded = [];
 
-  if (!fs.existsSync(path.join(rootDir, "models.json")) || !fs.existsSync(path.join(rootDir, "jp", "models.json"))) {
+  if (
+    !(await fileExistsNonEmptyAsync(path.join(rootDir, "models.json"))) ||
+    !(await fileExistsNonEmptyAsync(path.join(rootDir, "jp", "models.json")))
+  ) {
     const twRaw = await fetchRemoteBytes(`${cleanStorage}/models.json`, fetchOpts);
     const twDoc = JSON.parse(twRaw.toString("utf8"));
     let jpDoc = { models: [] };
     try {
       const jpRaw = await fetchRemoteBytes(`${cleanStorage}/jp/models.json`, fetchOpts);
       jpDoc = JSON.parse(jpRaw.toString("utf8"));
-      writeSafeRelFile(rootDir, "jp/models.json", jpRaw);
+      await writeSafeRelFileAsync(rootDir, "jp/models.json", jpRaw);
       downloaded.push("jp/models.json");
     } catch (e) {
       logger.warn?.(`cloud-site: jp/models.json unavailable (${e.message})`);
@@ -179,32 +205,38 @@ export const ensureCloudRuntimeBase = async ({
         mergedModels.push({ ...jm, manifest: `models/${jm.id}.json` });
       }
     }
-    writeSafeRelFile(rootDir, "models.json", Buffer.from(JSON.stringify({ ...twDoc, models: mergedModels }, null, 2)));
+    await writeSafeRelFileAsync(
+      rootDir,
+      "models.json",
+      Buffer.from(JSON.stringify({ ...twDoc, models: mergedModels }, null, 2)),
+    );
     downloaded.push("models.json");
   }
 
-  if (!fs.existsSync(motionMainDest) || !fs.existsSync(motionSubDest)) {
+  if (!(await fileExistsNonEmptyAsync(motionMainDest)) || !(await fileExistsNonEmptyAsync(motionSubDest))) {
     try {
       const msBytes = await fetchRemoteBytes(motionSyncUrl || `${cleanStorage}/${motionSubRel}`, fetchOpts);
-      writeSafeRelFile(rootDir, "vendor/live2dcubismmotionsynccore.min.js", msBytes);
-      writeSafeRelFile(rootDir, motionSubRel, msBytes);
+      await Promise.all([
+        writeSafeRelFileAsync(rootDir, "vendor/live2dcubismmotionsynccore.min.js", msBytes),
+        writeSafeRelFileAsync(rootDir, motionSubRel, msBytes),
+      ]);
       downloaded.push("vendor/live2dcubismmotionsynccore.min.js");
     } catch (e) {
       logger.warn?.(`cloud-site: MotionSync core download failed (${e.message})`);
     }
   }
 
-  if (coreUrl && !fs.existsSync(coreDest)) {
+  if (coreUrl && !(await fileExistsNonEmptyAsync(coreDest))) {
     try {
       const coreBytes = await fetchRemoteBytes(coreUrl, fetchOpts);
-      writeSafeRelFile(rootDir, "vendor/live2dcubismcore.min.js", coreBytes);
+      await writeSafeRelFileAsync(rootDir, "vendor/live2dcubismcore.min.js", coreBytes);
       downloaded.push("vendor/live2dcubismcore.min.js");
     } catch (e) {
       logger.warn?.(`cloud-site: Cubism core download skipped (${e.message})`);
     }
   }
 
-  if (!isRuntimeSeedComplete(rootDir, seedRel, lang)) {
+  if (!(await isRuntimeSeedCompleteAsync(rootDir, seedRel, lang))) {
     let remoteIndex = { stories: [] };
     try {
       remoteIndex = JSON.parse((await fetchRemoteBytes(`${cleanStorage}/stories.json`, fetchOpts)).toString("utf8"));
@@ -225,9 +257,7 @@ export const ensureCloudRuntimeBase = async ({
 
     const allRefs = [...Object.values(cleanFiles), ...Object.values(langFiles)];
     const blobRels = [...new Set(allRefs.flatMap(collectEntryAssetRels))];
-    for (const rel of blobRels) {
-      await ensureRemoteBlob(rootDir, cleanStorage, rel, fetchOpts);
-    }
+    await mapLimit(blobRels, 12, (rel) => ensureRemoteBlob(rootDir, cleanStorage, rel, fetchOpts));
 
     const strippedManifest = {
       ...rawManifest,
@@ -236,14 +266,14 @@ export const ensureCloudRuntimeBase = async ({
       files: cleanFiles,
       languages: targetLang ? { [targetLang]: { files: langFiles } } : {},
     };
-    writeSafeRelFile(rootDir, actualRel, Buffer.from(JSON.stringify(strippedManifest, null, 2)));
+    await writeSafeRelFileAsync(rootDir, actualRel, Buffer.from(JSON.stringify(strippedManifest, null, 2)));
     downloaded.push(actualRel);
 
     const localIndexPath = path.join(rootDir, "stories.json");
     let localStories = [];
-    if (fs.existsSync(localIndexPath)) {
+    if (await fileExistsNonEmptyAsync(localIndexPath)) {
       try {
-        const cur = JSON.parse(fs.readFileSync(localIndexPath, "utf8"));
+        const cur = JSON.parse(await fs.promises.readFile(localIndexPath, "utf8"));
         if (Array.isArray(cur?.stories)) localStories = cur.stories;
       } catch { /* rebuild index cleanly */ }
     }
@@ -258,7 +288,7 @@ export const ensureCloudRuntimeBase = async ({
       audio: false,
     };
     const withoutSeed = localStories.filter((s) => s?.manifest !== actualRel);
-    writeSafeRelFile(rootDir, "stories.json", Buffer.from(JSON.stringify({
+    await writeSafeRelFileAsync(rootDir, "stories.json", Buffer.from(JSON.stringify({
       format: remoteIndex.format || "ournotes.stories/1",
       stories: [seedIndexEntry, ...withoutSeed],
     }, null, 2)));
@@ -319,17 +349,17 @@ const extractRequestedAssets = (script) => {
   return { models, stages, music, sounds, frames, postEffects, effects, stills, transitions };
 };
 
-const entryBlobsPresent = (site, filesMap) => {
+const entryBlobsPresentAsync = async (site, filesMap) => {
   if (!filesMap || typeof filesMap !== "object") return false;
   for (const entry of Object.values(filesMap)) {
     for (const rel of collectEntryAssetRels(entry)) {
-      if (!fs.existsSync(path.join(site, ...rel.split("/")))) return false;
+      if (!(await fileExistsNonEmptyAsync(path.join(site, ...rel.split("/"))))) return false;
     }
   }
   return true;
 };
 
-const scanLocalAssets = (site) => {
+const scanLocalAssetsAsync = async (site) => {
   const stageIds = new Set();
   const cueFiles = new Map();
   const absorbManifest = (m) => {
@@ -350,20 +380,20 @@ const scanLocalAssets = (site) => {
   };
 
   const storiesDir = path.join(site, "stories");
-  if (fs.existsSync(storiesDir)) {
-    for (const f of fs.readdirSync(storiesDir)) {
-      if (!f.endsWith(".json")) continue;
-      try {
-        absorbManifest(JSON.parse(fs.readFileSync(path.join(storiesDir, f), "utf8")));
-      } catch { /* ignore corrupt */ }
-    }
-  }
+  const storyFiles = (await fs.promises.readdir(storiesDir).catch(() => []))
+    .filter((f) => f.endsWith(".json"))
+    .sort();
+  await mapLimit(storyFiles, 16, async (f) => {
+    try {
+      absorbManifest(JSON.parse(await fs.promises.readFile(path.join(storiesDir, f), "utf8")));
+    } catch { /* ignore corrupt */ }
+  });
   const poolPath = path.join(site, "cloud-pool.json");
   let cloudPool = { format: "ournotes.cloud-pool/1", updatedAt: "", stages: {}, audio: {} };
   let repairedStages = false;
-  if (fs.existsSync(poolPath)) {
+  if (await fileExistsNonEmptyAsync(poolPath)) {
     try {
-      const prev = JSON.parse(fs.readFileSync(poolPath, "utf8"));
+      const prev = JSON.parse(await fs.promises.readFile(poolPath, "utf8"));
       if (prev && typeof prev === "object") {
         cloudPool = {
           format: "ournotes.cloud-pool/1",
@@ -373,12 +403,12 @@ const scanLocalAssets = (site) => {
         };
       }
       for (const [id, st] of Object.entries(cloudPool.stages)) {
-        if (!st?.prefab || !entryBlobsPresent(site, st.files || {})) continue;
+        if (!st?.prefab || !(await entryBlobsPresentAsync(site, st.files || {}))) continue;
         if (ensureStageFocusPoints(st.prefab)) repairedStages = true;
         stageIds.add(id);
       }
       for (const [cue, au] of Object.entries(cloudPool.audio)) {
-        if (au?.files && Object.keys(au.files).length && entryBlobsPresent(site, au.files)) {
+        if (au?.files && Object.keys(au.files).length && (await entryBlobsPresentAsync(site, au.files))) {
           cueFiles.set(cue, au.sheet);
         }
       }
@@ -419,34 +449,19 @@ const findDonorAudioMatch = (files, cue, preferredSheet) => {
   return null;
 };
 
-const modelAssetsPresent = (site, modelId) => {
+const modelAssetsPresentAsync = async (site, modelId) => {
   const mf = path.join(site, "models", `${modelId}.json`);
-  if (!fs.existsSync(mf)) return false;
+  if (!(await fileExistsNonEmptyAsync(mf))) return false;
   try {
-    const mm = JSON.parse(fs.readFileSync(mf, "utf8"));
-    for (const entry of Object.values(mm.files || {})) {
-      for (const rel of collectEntryAssetRels(entry)) {
-        if (!fs.existsSync(path.join(site, ...rel.split("/")))) return false;
-      }
+    const mm = JSON.parse(await fs.promises.readFile(mf, "utf8"));
+    const rels = [...new Set(Object.values(mm.files || {}).flatMap(collectEntryAssetRels))];
+    for (const rel of rels) {
+      if (!(await fileExistsNonEmptyAsync(path.join(site, ...rel.split("/"))))) return false;
     }
     return true;
   } catch {
     return false;
   }
-};
-
-const mapLimit = async (items, limit, fn) => {
-  if (!items.length) return [];
-  const results = new Array(items.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const idx = next++;
-      results[idx] = await fn(items[idx], idx);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results;
 };
 
 // Materializes any Live2D model, stage, BGM, SE, frame, post-effect, effect, still or rule transition
@@ -473,7 +488,7 @@ export const materializeSiteStoryAssets = async ({
   const lang = language || script.language || "zh-Hans";
   const cc = loadCloudCatalog();
   const req = extractRequestedAssets(script);
-  const { stageIds: localStages, cueFiles: localCues, cloudPool, repairedStages } = scanLocalAssets(site);
+  const { stageIds: localStages, cueFiles: localCues, cloudPool, repairedStages } = await scanLocalAssetsAsync(site);
   const donorManifests = new Map();
   const materialized = [];
   let poolDirty = repairedStages;
@@ -507,11 +522,14 @@ export const materializeSiteStoryAssets = async ({
   const pendingAudio = {};
 
   // 1. Live2D Models
-  const missingModels = [...req.models].filter((modelId) => !modelAssetsPresent(site, modelId));
+  const missingModels = [];
+  for (const modelId of req.models) {
+    if (!(await modelAssetsPresentAsync(site, modelId))) missingModels.push(modelId);
+  }
   await mapLimit(missingModels, 4, async (modelId) => {
     signal?.throwIfAborted?.();
     const didMaterialize = await withAssetLock(`model:${path.resolve(site)}:${modelId}`, async () => {
-      if (modelAssetsPresent(site, modelId)) return false;
+      if (await modelAssetsPresentAsync(site, modelId)) return false;
       const meta = cc.modelMap.get(modelId);
       const candidates = meta?.region === "jp"
         ? [{ manifest: meta.manifest, remoteBase: `${cleanStorage}/jp` }, { manifest: `models/${modelId}.json`, remoteBase: cleanStorage }]
@@ -535,21 +553,21 @@ export const materializeSiteStoryAssets = async ({
         logger.warn?.(`cloud-site: could not fetch model manifest for ${modelId}`);
         return false;
       }
-      await mapLimit(Object.values(mm.files), 4, (entry) => mirrorManifestEntry(modelId, entry, usedRemote));
-      writeSafeRelFile(site, `models/${modelId}.json`, Buffer.from(JSON.stringify(mm, null, 2)));
-      await withSiteIndexLock(site, () => {
+      await mapLimit(Object.values(mm.files), 8, (entry) => mirrorManifestEntry(modelId, entry, usedRemote));
+      await writeSafeRelFileAsync(site, `models/${modelId}.json`, Buffer.from(JSON.stringify(mm, null, 2)));
+      await withSiteIndexLock(site, async () => {
         const modelsIndexPath = path.join(site, "models.json");
-        if (fs.existsSync(modelsIndexPath)) {
+        if (await fileExistsNonEmptyAsync(modelsIndexPath)) {
           try {
-            const idx = JSON.parse(fs.readFileSync(modelsIndexPath, "utf8"));
+            const idx = JSON.parse(await fs.promises.readFile(modelsIndexPath, "utf8"));
             if (Array.isArray(idx.models)) {
               const hit = idx.models.find((m) => m?.id === modelId);
               if (!hit) {
                 idx.models.push({ id: modelId, manifest: `models/${modelId}.json` });
-                writeAtomic(modelsIndexPath, JSON.stringify(idx, null, 2));
+                await writeAtomicAsync(modelsIndexPath, JSON.stringify(idx, null, 2));
               } else if (hit.manifest !== `models/${modelId}.json`) {
                 hit.manifest = `models/${modelId}.json`;
-                writeAtomic(modelsIndexPath, JSON.stringify(idx, null, 2));
+                await writeAtomicAsync(modelsIndexPath, JSON.stringify(idx, null, 2));
               }
             }
           } catch { /* ignore */ }
@@ -620,7 +638,7 @@ export const materializeSiteStoryAssets = async ({
         const webpUrl = `${cleanAssets}/${encodeURIComponent(lang)}/Adv/Stage/${stageId}/data/${stageId}/${stageId}.webp`;
         const webpBytes = await fetchRemoteBytes(webpUrl, fetchOpts);
         const { width, height } = webpDimensions(webpBytes);
-        const texEntry = writeAsset(site, webpBytes, "webp");
+        const texEntry = await writeAssetAsync(site, webpBytes, "webp");
         const texRel = `textures/${stageId}-${stageId}.webp`;
         const prefab = synthesizeStagePrefab(stageId, width, height, texRel);
         return {
@@ -721,7 +739,7 @@ export const materializeSiteStoryAssets = async ({
         try {
           const audioUrl = `${cleanAssets}/${encodeURIComponent(lang)}/Cri/Sound/${fbSheet}/${cue}.m4a`;
           const m4aBytes = await fetchRemoteBytes(audioUrl, fetchOpts);
-          const m4aEntry = writeAsset(site, m4aBytes, "m4a");
+          const m4aEntry = await writeAssetAsync(site, m4aBytes, "m4a");
           const cueEntry = probeM4aCue(m4aBytes, cue, isBgm);
           return {
             sheet: fbSheet,
@@ -747,12 +765,12 @@ export const materializeSiteStoryAssets = async ({
   });
 
   if (poolDirty) {
-    await withSiteIndexLock(site, () => {
+    await withSiteIndexLock(site, async () => {
       const poolPath = path.join(site, "cloud-pool.json");
       let latest = cloudPool;
-      if (fs.existsSync(poolPath)) {
+      if (await fileExistsNonEmptyAsync(poolPath)) {
         try {
-          const prev = JSON.parse(fs.readFileSync(poolPath, "utf8"));
+          const prev = JSON.parse(await fs.promises.readFile(poolPath, "utf8"));
           if (prev && typeof prev === "object") {
             latest = {
               format: "ournotes.cloud-pool/1",
@@ -769,7 +787,7 @@ export const materializeSiteStoryAssets = async ({
       Object.assign(latest.stages, pendingStages);
       Object.assign(latest.audio, pendingAudio);
       latest.updatedAt = new Date().toISOString();
-      writeSafeRelFile(site, "cloud-pool.json", Buffer.from(JSON.stringify(latest, null, 2)));
+      await writeSafeRelFileAsync(site, "cloud-pool.json", Buffer.from(JSON.stringify(latest, null, 2)));
     });
   }
 

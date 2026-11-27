@@ -8,6 +8,12 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  getRustBridgeServerInfo,
+  isRustExporterAvailable,
+  startRustBridgeServer,
+  stopRustBridgeServer,
+} from "../export/rustExporter.js";
 
 export const HOST_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const PACKAGE_DIR = path.resolve(HOST_DIR, "../..");
@@ -35,6 +41,7 @@ const TYPES = {
 const typeOf = (p) => TYPES[path.extname(p).toLowerCase()] || "application/octet-stream";
 const encOf = (p) => (p.endsWith(".gz") ? "gzip" : p.endsWith(".br") ? "br" : null);
 const JW = /^[a-z0-9][a-z0-9-]{2,80}$/;
+let bridgeRefCount = 0;
 const SOUND_EXT = new Set(["wav", "m4a", "mp3", "flac", "ogg", "aac", "opus", "bin"]);
 const FONT_EXT_FORMAT = new Map([
   [".woff2", "woff2"], [".woff", "woff"], [".ttf", "truetype"], [".otf", "opentype"], [".ttc", "truetype"],
@@ -187,7 +194,8 @@ const sendFile = (res, file, type = null, cacheControl = "no-store") => {
 // opts: { site, files: Map(logical site path -> Buffer|string), core, motionsync, outputDir, fontsDir, logger }
 // -> { url, jobsDir, createJob(config), close() }
 export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_CORE_URL, motionsync = "",
-                                   outputDir, fontsDir = "", logger = console }) => new Promise((resolve, reject) => {
+                                   outputDir, fontsDir = "", useRustExporter = true,
+                                   logger = console }) => new Promise((resolve, reject) => {
   const jobs = new Map();
   const warms = new Map();
   const coreFile = core && !/^https?:\/\//i.test(core) ? path.resolve(core) : null;
@@ -198,6 +206,29 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
   const fontRoutes = buildFontRoutes({ site, fontsDir });
   const jobsDir = path.join(outputDir, "jobs");
   fs.mkdirSync(jobsDir, { recursive: true });
+  let acquiredBridge = false;
+  const bridgeToken = crypto.randomBytes(16).toString("hex");
+  const ensureBridgeEndpoint = () => {
+    if (useRustExporter === false || !isRustExporterAvailable() || process.env.OURNOTES_USE_RUST_BRIDGE === "0") {
+      return null;
+    }
+    try {
+      const existing = getRustBridgeServerInfo();
+      if (existing?.running && existing?.wsUrl) return existing;
+      const started = startRustBridgeServer({
+        allowedOutputDirs: [jobsDir, outputDir],
+        bridgeToken,
+      });
+      if (started?.running) {
+        acquiredBridge = true;
+        bridgeRefCount += 1;
+        return started;
+      }
+    } catch (e) {
+      logger.debug?.(`rust binary bridge unavailable (${e.message}), using HTTP endpoints`);
+    }
+    return null;
+  };
 
   const escapeAttr = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
   const page = `<!doctype html><html><head><meta charset="utf-8"><title>ournotes render</title>` +
@@ -239,6 +270,20 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
     const u = new URL(req.url, "http://127.0.0.1");
     const p = u.pathname;
     try {
+      // ---- Rust binary WS bridge discovery ------------------------------------------------------------------
+      if (p === "/bridge/binary-stream-endpoint" && req.method === "GET") {
+        const info = ensureBridgeEndpoint();
+        if (!info?.running || !info?.wsUrl) {
+          return send(res, 200, JSON.stringify({ ok: false, backend: "http" }), "application/json");
+        }
+        return send(res, 200, JSON.stringify({
+          ok: true,
+          backend: "rust",
+          wsUrl: info.wsUrl,
+          token: info.token || "",
+        }), "application/json");
+      }
+
       // ---- warm endpoints -----------------------------------------------------------------------------------
       const warmMatch = p.match(/^\/warm\/([a-z0-9-]+)\/(config\.json|job)$/);
       if (warmMatch) {
@@ -297,10 +342,41 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
               await fs.promises.writeFile(path.join(job.framesDir, `${String(n).padStart(6, "0")}.jpg`), body);
             }
           } else {
-            fs.writeFileSync(path.join(job.framesDir, `${String(n).padStart(6, "0")}.jpg`), body);
+            await fs.promises.writeFile(path.join(job.framesDir, `${String(n).padStart(6, "0")}.jpg`), body);
           }
           job.frames = Math.max(job.frames, n + 1);
           return send(res, 200, "ok");
+        }
+        if (what === "/rawframe" && req.method === "POST") {
+          if (!job.onRawFrame) return send(res, 404, "rawframe pipe not enabled");
+          const body = await readBody(req, 16 * 1024 * 1024);
+          if (!body.length) return send(res, 400, "empty raw frame chunk");
+          if (job.rawFrameBytes > 0 && body.length % job.rawFrameBytes !== 0) {
+            return send(res, 400, `raw frame chunk length ${body.length} is not a multiple of ${job.rawFrameBytes}`);
+          }
+          const framesInChunk = job.rawFrameBytes > 0 ? Math.floor(body.length / job.rawFrameBytes) : 1;
+          await job.onRawFrame(body, framesInChunk);
+          job.frames += framesInChunk;
+          return send(res, 200, "ok");
+        }
+        if (what === "/frame-repeat" && req.method === "POST") {
+          if (!job.onRepeatFrame) return send(res, 404, "frame-repeat not enabled");
+          const body = await readBody(req, 16 * 1024);
+          let data;
+          try { data = JSON.parse(body.toString("utf8")); } catch { return send(res, 400, "bad JSON"); }
+          const rawCount = data?.count === undefined ? 1 : data.count;
+          if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || rawCount < 0 || rawCount > 3600) {
+            return send(res, 400, JSON.stringify({ ok: false, error: "Invalid count in frame-repeat" }), "application/json");
+          }
+          if (rawCount === 0) return send(res, 200, JSON.stringify({ ok: true, repeated: 0 }), "application/json");
+          try {
+            await job.onRepeatFrame(rawCount);
+            job.frames += rawCount;
+            return send(res, 200, JSON.stringify({ ok: true, repeated: rawCount }), "application/json");
+          } catch (err) {
+            const status = err?.statusCode === 400 ? 400 : 500;
+            return send(res, status, JSON.stringify({ ok: false, error: err?.message || String(err) }), "application/json");
+          }
         }
         if (what === "/cues-prepare" && req.method === "POST") {
           const body = await readBody(req, 4 * 1024 * 1024);
@@ -362,7 +438,7 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
           const ext = String(req.headers["x-ext"] || "bin").toLowerCase();
           if (!SOUND_EXT.has(ext)) return send(res, 400, "bad extension");
           const body = await readBody(req, 64 * 1024 * 1024);
-          fs.writeFileSync(path.join(job.cuesDir, `${soundId}.${ext}`), body);
+          await fs.promises.writeFile(path.join(job.cuesDir, `${soundId}.${ext}`), body);
           return send(res, 200, "ok");
         }
         if (what === "/progress" && req.method === "POST") {
@@ -456,12 +532,18 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
         fs.mkdirSync(cuesDir, { recursive: true });
         let resolveResult, rejectResult;
         const result = new Promise((r, j) => { resolveResult = r; rejectResult = j; });
+        const w = Number(config?.width) || 0;
+        const h = Number(config?.height) || 0;
+        const rawFrameBytes = w > 0 && h > 0 && w % 2 === 0 && h % 2 === 0 ? (w * h * 3) / 2 : 0;
         const job = {
           id, dir, framesDir, cuesDir, mp4File,
           config: { ...config, jobId: id }, frames: 0, progress: null,
           files: hooks.files || null,
           site: hooks.site || "",
           onFrame: hooks.onFrame || null,
+          onRawFrame: hooks.onRawFrame || null,
+          onRepeatFrame: hooks.onRepeatFrame || null,
+          rawFrameBytes,
           keepFrames: !!hooks.keepFrames,
           onPrepareCues: hooks.onPrepareCues || null,
           mp4Handle: null, mp4Pos: 0, mp4Ready: false, mp4WriteChain: Promise.resolve(),
@@ -511,6 +593,13 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
         jobs.delete(job.id);
       },
       close() {
+        if (acquiredBridge) {
+          acquiredBridge = false;
+          bridgeRefCount = Math.max(0, bridgeRefCount - 1);
+          if (bridgeRefCount === 0) {
+            try { stopRustBridgeServer(); } catch { /* ignore */ }
+          }
+        }
         for (const rec of [...warms.values()]) {
           rec.disposed = true;
           rec.cleanupWaiter?.();
